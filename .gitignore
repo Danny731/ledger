@@ -1,0 +1,21 @@
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+.DS_Store
+# App 工程由 xcodegen 生成，只提交 project.yml
+App/Ledger.xcodeproj
+# 个人账单数据不入库
+*.csv
+*.xlsx
+local-data/
+# 本地数据库和签名文件
+*.store
+*.store-wal
+*.store-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.mobileprovision
+*.p12

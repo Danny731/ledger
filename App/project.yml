@@ -1,0 +1,85 @@
+name: Ledger
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Ledger:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - Ledger
+    dependencies:
+      - package: LedgerCore
+        product: LedgerCore
+      - package: LedgerCore
+        product: LedgerStore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: pro.floatingo.ledger
+        INFOPLIST_FILE: Ledger/Info.plist
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+  LedgerPresentationTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - Tests
+      - Ledger/Presentation.swift
+      - Ledger/AdaptiveUI.swift
+    dependencies:
+      - package: LedgerCore
+        product: LedgerCore
+      - package: LedgerCore
+        product: LedgerStore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: pro.floatingo.ledger.presentation-tests
+  LedgerUITestHost:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - Ledger
+    dependencies:
+      - package: LedgerCore
+        product: LedgerCore
+      - package: LedgerCore
+        product: LedgerStore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: pro.floatingo.ledger.uitesting
+        INFOPLIST_FILE: Ledger/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Ledger UI Tests
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) UI_TESTING"
+  LedgerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - UITests
+    dependencies:
+      - target: LedgerUITestHost
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: pro.floatingo.ledger.uitests
+        TEST_TARGET_NAME: LedgerUITestHost
+schemes:
+  Ledger:
+    build:
+      targets:
+        Ledger: all
+    test:
+      targets:
+        - LedgerPresentationTests
+        - LedgerUITests
+packages:
+  LedgerCore:
+    path: ../LedgerCore
