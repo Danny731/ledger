@@ -1,17 +1,29 @@
 # Ledger
 
-Ledger 是一个用 SwiftUI 和 SwiftData 开发的本地个人记账应用，支持账单导入、账户余额、预算、报表、报销、借款与信用卡分期。账本保存在设备上，可通过应用导出备份。
+Ledger 是一款用 SwiftUI 和 SwiftData 开发的 iPhone 个人记账应用。账本保存在设备上，支持导入小青账历史记录、追加支付宝和微信账单，以及通过 JSON 备份迁移账本。
+
+## 近期更新
+
+| 入口 | 主要变化 |
+| --- | --- |
+| 记一笔 | 支持加减算式、常用分类和快捷日期。填写优惠、手续费或实际扣款时，自动计算其余金额。转账和还款会同时预览两端金额。 |
+| 账单 | 分类网格支持多选子分类。可组合筛选日期、账户、类型和标签，逐项移除条件，批量调整支出分类。退款选单显示实付、已退和可退金额。 |
+| 主页 → 资产 | 账户详情可分周期查看收支，信用卡可按账单日浏览。借出本金和朋友垫付的待收部分计入净资产，待付订单单独展示。 |
+| 信用卡 | 消费和退款可单笔或批量调整账单归属，保留原交易日期和月度统计。分期可手动计入账单、调整排期并关联实际还款。 |
+| 工具 | 垫付支持全额、平均和自定义分摊。待付订单可登记定金和尾款。已有收款、付款记录可以直接关联，避免重复入账。 |
+
+**备份兼容性**　当前导出格式为 v16，支持恢复 v1 至 v15 的备份。恢复到已有账本会替换当前数据，操作前请先导出备份。
 
 ## 构建
 
-使用 Xcode 27.2、iOS 27 SDK 与 XcodeGen。在仓库根目录运行：
+需要支持 iOS 27 SDK 的 Xcode 和 XcodeGen。最近使用 Xcode 27.3 验证。在仓库根目录运行以下命令。
 
 ```sh
 xcodegen generate --spec App/project.yml
 open App/Ledger.xcodeproj
 ```
 
-在 Xcode 中选择 Ledger scheme 及 iOS 模拟器并运行。真机调试时，在 Signing & Capabilities 选择自己的开发团队并使用可用的 Bundle Identifier。
+选择 Ledger scheme 和 iOS 模拟器即可运行。真机调试请在 Signing & Capabilities 中选择自己的开发团队，设置可用的 Bundle Identifier。
 
 ## 测试
 
@@ -20,4 +32,6 @@ open App/Ledger.xcodeproj
 ./scripts/test-ui.sh
 ```
 
-界面测试使用独立的测试应用和内存账本。项目结构、导入规则和备份格式见[开发文档](docs/DEVELOPMENT.md)。
+界面测试使用独立的测试应用和内存账本，默认目标为 iPhone 18 Pro 模拟器。无需真实账单。
+
+[开发文档](docs/DEVELOPMENT.md) · [术语表](GLOSSARY.md) · [账户图标来源](docs/account-icon-sources.md)
