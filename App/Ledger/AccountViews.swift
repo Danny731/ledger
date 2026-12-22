@@ -61,6 +61,7 @@ struct CreditCardDue {
 }
 
 struct AccountBalanceRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let state: AccountState
     let balance: Cents
     let bank: AccountBank?
@@ -69,59 +70,86 @@ struct AccountBalanceRow: View {
 
     var body: some View {
         let cardType = AccountCardType.inferred(for: state, bank: bank)
-        LedgerPair {
-            HStack(spacing: 10) {
-                AccountBadge(name: state.name, bank: bank, size: iconSize)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(state.name).fontWeight(.medium)
-                    LedgerFlowLayout(spacing: 6) {
-                        if let type = cardType {
-                            let color = type == .credit ? LedgerColor.accent : LedgerColor.income
-                            Text(type.rawValue)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(color)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(color.opacity(0.12), in: Capsule())
+        VStack(alignment: .leading, spacing: 8) {
+            LedgerPair(alignment: .center) {
+                HStack(spacing: 10) {
+                    AccountBadge(name: state.name, bank: bank, size: iconSize)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(state.name).fontWeight(.medium)
+                        LedgerFlowLayout(spacing: 6) {
+                            if let type = cardType {
+                                let color = type == .credit ? LedgerColor.accent : LedgerColor.income
+                                Text(type.rawValue)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(color)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(color.opacity(0.12), in: Capsule())
+                            }
+                            if let bank, !state.name.contains(bank.name) {
+                                Text(bank.name).font(.caption).foregroundStyle(LedgerColor.secondary)
+                            }
                         }
-                        if let bank, !state.name.contains(bank.name) {
-                            Text(bank.name).font(.caption).foregroundStyle(LedgerColor.secondary)
+                        if state.excludedFromNetWorth {
+                            Text("不计净资产").font(.caption).foregroundStyle(LedgerColor.secondary)
                         }
                     }
-                    if state.excludedFromNetWorth {
-                        Text("不计净资产").font(.caption).foregroundStyle(LedgerColor.secondary)
+                }
+            } trailing: {
+                if cardType == .credit {
+                    if creditDue?.isPaidOff == true, let creditDue {
+                        Text(creditDue.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(LedgerColor.income)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(LedgerColor.income.opacity(0.12), in: Capsule())
+                    } else {
+                        VStack(alignment: typeSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
+                            Text(creditDue?.title ?? "已出账剩余应还")
+                                .font(.caption)
+                                .foregroundStyle(LedgerColor.secondary)
+                            if let creditDue {
+                                Text("¥\(LedgerFormat.money(creditDue.remaining))")
+                                    .fontWeight(.semibold).monospacedDigit()
+                                    .contentTransition(.numericText())
+                            } else {
+                                Text("待录入账单").font(.subheadline).foregroundStyle(LedgerColor.accent)
+                            }
+                        }
                     }
+                } else {
+                    Text("¥\(LedgerFormat.money(balance))")
+                        .fontWeight(.semibold).monospacedDigit()
+                        .contentTransition(.numericText())
                 }
             }
-        } trailing: {
-            if cardType == .credit {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(creditDue?.title ?? "已出账剩余应还")
-                        .font(.caption)
-                        .foregroundStyle(creditDue?.isPaidOff == true ? LedgerColor.income : LedgerColor.secondary)
-                    if let creditDue {
-                        if !creditDue.isPaidOff {
-                            Text("¥\(LedgerFormat.money(creditDue.remaining))").fontWeight(.semibold).monospacedDigit()
-                        }
-                    } else {
-                        Text("待录入账单").font(.subheadline).foregroundStyle(LedgerColor.accent)
-                    }
-                    if let unbilled = creditDue?.unbilledAmount {
+            if cardType == .credit, let unbilled = creditDue?.unbilledAmount {
+                LedgerPair {
+                    HStack(spacing: 6) {
                         Text("预估未出账单").font(.caption).foregroundStyle(LedgerColor.secondary)
-                            .padding(.top, 3)
-                        Text("¥\(LedgerFormat.money(unbilled))").fontWeight(.medium).monospacedDigit()
-                        if let nextDate = creditDue?.nextStatementDate {
-                            Text("下期账单日 \(LedgerFormat.date(nextDate, pattern: "M月d日"))")
-                                .font(.caption).foregroundStyle(LedgerColor.secondary)
-                        }
+                        Text("¥\(LedgerFormat.money(unbilled))")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                    }
+                } trailing: {
+                    if let nextDate = creditDue?.nextStatementDate {
+                        Text("下期账单日 \(LedgerFormat.date(nextDate, pattern: "M月d日"))")
+                            .font(.caption).foregroundStyle(LedgerColor.secondary)
                     }
                 }
-                .accessibilityElement(children: .combine)
-            } else {
-                Text("¥\(LedgerFormat.money(balance))").fontWeight(.semibold).monospacedDigit()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
+                }
             }
         }
-        .frame(minHeight: 44).contentShape(Rectangle())
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -213,9 +241,9 @@ struct AccountDetailView: View {
     @State private var reconcile = false
     @State private var showCreditStatement = false
     @State private var showCreditStatementDay = false
+    @State private var showBatchBillInstallments = false
     @State private var confirmDelete = false
     @State private var errorMessage: String?
-    @State private var editing: LedgerTransaction?
     private var state: AccountState? { model.accountStates.first { $0.name == name } }
     private var bank: AccountBank? {
         state.flatMap { AccountBank.resolved(for: $0, repaymentBanks:
@@ -228,6 +256,10 @@ struct AccountDetailView: View {
         guard isCreditCard, let state else { return nil }
         return CreditCardDue.current(for: state, transactions: model.transactions, asOf: model.now)
     }
+    private var unbilledInstallments: [InstallmentLedger.UnbilledInstallmentCandidate] {
+        guard isCreditCard else { return [] }
+        return InstallmentLedger.nextUnbilledPeriods(for: name, in: model.transactions)
+    }
     @ScaledMetric(relativeTo: .body) private var badgeSize = 40.0
     private var hasTransactions: Bool {
         model.transactions.contains { $0.account == name || $0.toAccount == name }
@@ -235,7 +267,6 @@ struct AccountDetailView: View {
 
     private var visibleTransactions: [LedgerTransaction] {
         let activity = model.billTransactions.filter { $0.account == name || $0.toAccount == name }
-            .sorted { ($0.date, $0.sequence, $0.id) > ($1.date, $1.sequence, $1.id) }
         // 现有账户模型用负债账户标记信用卡及同类账户。
         guard state?.isLiability == true else { return activity }
         let pendingRepayments = activity.filter { $0.kind == .repayment && $0.isPending(asOf: model.now) }
@@ -245,7 +276,10 @@ struct AccountDetailView: View {
     }
 
     var body: some View {
-        List {
+        let day = isCreditCard ? state?.creditStatementDay : nil
+        let candidates = day == nil ? [] : CardPostingService.eligible(model.transactions, account: name, asOf: model.now)
+        BillBrowser(model: model, bills: visibleTransactions, accountName: name, isCreditCard: isCreditCard,
+                    statementDay: day, postingIDs: Set(candidates.map(\.id))) {
             if let state {
                 Section {
                     LedgerPair {
@@ -313,6 +347,15 @@ struct AccountDetailView: View {
                         }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("account.creditStatementDay")
+                        if !unbilledInstallments.isEmpty {
+                            Button { showBatchBillInstallments = true } label: {
+                                LedgerValueRow(title: "分期待计入账单", value: "\(unbilledInstallments.count) 笔")
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("account.billInstallments")
+                        }
                     }
                     if !state.isInactive {
                         AddTransactionButton(model: model, presetAccount: state.name, fillsWidth: true)
@@ -324,17 +367,6 @@ struct AccountDetailView: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("account.reconcile")
-                }
-                let activity = visibleTransactions
-                Section("账户流水（\(activity.count) 笔）") {
-                    if activity.isEmpty { Text("还没有账单").foregroundStyle(LedgerColor.secondary) }
-                    ForEach(activity) { transaction in
-                        Button { if transaction.kind != .reimbursement && transaction.kind != .loanRecovery { editing = transaction } } label: {
-                            TransactionRow(transaction: transaction, now: model.now)
-                        }
-                        .foregroundStyle(.primary)
-                        .accessibilityIdentifier("account.bill.\(transaction.id)")
-                    }
                 }
             }
         }
@@ -370,8 +402,10 @@ struct AccountDetailView: View {
                 model.reload(context: context)
             }
         }
-        .sheet(item: $editing) { transaction in
-            TransactionForm(mode: .edit(transaction), onSaved: { model.reload(context: context) })
+        .sheet(isPresented: $showBatchBillInstallments) {
+            BatchBillInstallmentsSheet(candidates: unbilledInstallments, defaultDate: model.now) {
+                model.reload(context: context)
+            }
         }
     }
 
@@ -552,6 +586,100 @@ private struct CreditCardStatementDayEditor: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct BatchBillInstallmentsSheet: View {
+    let candidates: [InstallmentLedger.UnbilledInstallmentCandidate]
+    let onSaved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
+    @Environment(\.ledgerToast) private var showToast
+    @State private var billedDate: Date
+    @State private var selectedIDs: Set<String>
+    @State private var errorMessage: String?
+    @State private var saved = false
+
+    init(candidates: [InstallmentLedger.UnbilledInstallmentCandidate], defaultDate: Date, onSaved: @escaping () -> Void) {
+        self.candidates = candidates
+        self.onSaved = onSaved
+        _billedDate = State(initialValue: defaultDate)
+        _selectedIDs = State(initialValue: Set(candidates.map(\.id)))
+    }
+
+    private var selectedTotal: Cents {
+        candidates.filter { selectedIDs.contains($0.id) }.reduce(0) { $0 + $1.period.paidAmount }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("计入日期") {
+                    LedgerDatePicker(title: "计入日期", selection: $billedDate)
+                }
+                Section {
+                    ForEach(candidates) { item in
+                        let selected = selectedIDs.contains(item.id)
+                        Button {
+                            if selected { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) }
+                        } label: {
+                            LedgerPair {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.plan.purchase.note.isEmpty
+                                        ? (item.plan.purchase.category ?? "分期支出")
+                                        : item.plan.purchase.note)
+                                    Text("\(item.period.note) · 计划 \(LedgerFormat.date(item.period.effectiveDate, pattern: "M月d日"))")
+                                        .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                }
+                            } trailing: {
+                                HStack(spacing: 8) {
+                                    Text("¥\(LedgerFormat.money(item.period.paidAmount))").monospacedDigit()
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? LedgerColor.accent : LedgerColor.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("installments.batchBill.item.\(item.id)")
+                    }
+                } header: {
+                    Text("选择要计入的分期")
+                } footer: {
+                    Text("已选 \(selectedIDs.count) 笔，合计 ¥\(LedgerFormat.money(selectedTotal))。")
+                }
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(LedgerColor.expense)
+                }
+            }
+            .navigationTitle("计入本期账单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认计入") { save() }
+                        .disabled(selectedIDs.isEmpty || saved)
+                        .accessibilityIdentifier("installments.batchBill.confirm")
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard !saved, !selectedIDs.isEmpty else { return }
+        let ordered = candidates.map(\.id).filter { selectedIDs.contains($0) }
+        do {
+            try EditingService().billInstallmentPeriods(ordered, on: billedDate, into: context)
+            saved = true
+            showToast("已将 \(ordered.count) 笔分期计入账单")
+            onSaved()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

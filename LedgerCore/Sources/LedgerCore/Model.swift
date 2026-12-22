@@ -23,18 +23,24 @@ public enum TransactionKind: String, Sendable, Codable, CaseIterable {
     case reimbursement
     /// 收回已借出的本金。
     case loanRecovery
+    case advanceRecovery
 
     /// 是否按「转出账户 → 转入账户」记账。
     public var isTransferLike: Bool {
         switch self {
         case .transfer, .repayment, .openingBalance, .adjustment: true
-        case .expense, .income, .refund, .lend, .borrow, .reimbursement, .loanRecovery: false
+        case .expense, .income, .refund, .lend, .borrow, .reimbursement, .loanRecovery, .advanceRecovery: false
         }
     }
 
     /// 非转账类账单的资金方向：true 为流出。
     public var isOutflow: Bool {
         self == .expense || self == .lend
+    }
+
+    /// 可在记一笔中单独填写付款方的手续费、优惠或实际扣款。
+    public var supportsPaymentAdjustment: Bool {
+        isOutflow || self == .transfer || self == .repayment
     }
 
     /// 是否计入收支统计（报表、预算）。
@@ -75,6 +81,15 @@ public struct LedgerTransaction: Sendable, Equatable, Identifiable, Codable {
     public var foreignExpense: ForeignExpense?
     public var installmentPurchaseID: String?
     public var installmentPaymentID: String?
+    public var installmentBilledDate: Date?
+    public var advanceAmount: Cents?
+    public var advanceWaived: Cents?
+    public var advanceSourceID: String?
+    public var advanceWasIncome: Bool?
+    public var pendingOrderID: String?
+    public var pendingOrderWasExpense: Bool?
+    /// 手动指定的信用卡计入日。仅决定账单周期，不参与余额重放或自然月统计。
+    public var cardPostingDate: Date?
     /// 从同组已生效到账账单计算的分摊额。
     public var reimbursedAmount: Cents?
     public var book: String?
@@ -87,7 +102,11 @@ public struct LedgerTransaction: Sendable, Equatable, Identifiable, Codable {
         excludedFromStats: Bool = false, excludedFromBudget: Bool = false, reimbursable: Bool = false,
         refundedAmount: Cents? = nil, book: String? = nil, reimbursementClaimID: String? = nil,
         loanSourceID: String? = nil, loanRecoveryWasIncome: Bool? = nil, installmentPurchaseID: String? = nil,
-        foreignExpense: ForeignExpense? = nil, installmentPaymentID: String? = nil
+        foreignExpense: ForeignExpense? = nil, installmentPaymentID: String? = nil,
+        installmentBilledDate: Date? = nil, advanceAmount: Cents? = nil, advanceWaived: Cents? = nil,
+        advanceSourceID: String? = nil, advanceWasIncome: Bool? = nil,
+        pendingOrderID: String? = nil, pendingOrderWasExpense: Bool? = nil,
+        cardPostingDate: Date? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -111,14 +130,36 @@ public struct LedgerTransaction: Sendable, Equatable, Identifiable, Codable {
         self.loanRecoveryWasIncome = loanRecoveryWasIncome
         self.installmentPurchaseID = installmentPurchaseID
         self.installmentPaymentID = installmentPaymentID
+        self.installmentBilledDate = installmentBilledDate
+        self.advanceAmount = advanceAmount
+        self.advanceWaived = advanceWaived
+        self.advanceSourceID = advanceSourceID
+        self.advanceWasIncome = advanceWasIncome
+        self.pendingOrderID = pendingOrderID
+        self.pendingOrderWasExpense = pendingOrderWasExpense
+        self.cardPostingDate = cardPostingDate
         self.foreignExpense = foreignExpense
         self.book = book
+    }
+
+    /// 默认按原交易与生效时间中较晚者确定归属。还款、转账仍使用原日期。
+    public var cardPeriodDate: Date {
+        if kind == .expense || kind == .refund, let cardPostingDate { return cardPostingDate }
+        return max(date, effectiveDate)
     }
 
     /// 实际支付金额。
     public var paidAmount: Cents { amount + fee }
 
-    public var netExpense: Cents { paidAmount - (refundedAmount ?? 0) - (reimbursedAmount ?? 0) }
+    public var netExpense: Cents {
+        paidAmount - (refundedAmount ?? 0) - (reimbursedAmount ?? 0) - (advanceAmount ?? 0) + (advanceWaived ?? 0)
+    }
+
+    /// 免收可撤销，商家退款不能占用原垫付本金。
+    public var refundableAmount: Cents {
+        let remaining = amount - (refundedAmount ?? 0)
+        return advanceAmount == nil ? remaining : min(remaining, netExpense - (advanceWaived ?? 0))
+    }
 
     /// 缺少付款账户的关联排期在登记还款之前一直待还。
     public var awaitsInstallmentPayment: Bool {
@@ -128,6 +169,10 @@ public struct LedgerTransaction: Sendable, Equatable, Identifiable, Codable {
     /// 排期只跟踪期数，实际资金变动由关联的信用卡还款记录承担。
     public var isInstallmentSchedule: Bool {
         kind == .repayment && installmentPurchaseID != nil && account == nil
+    }
+
+    public var isBilledInstallment: Bool {
+        isInstallmentSchedule && (installmentBilledDate != nil || installmentPaymentID != nil)
     }
 
     public var isPending: Bool { isPending(asOf: .now) }

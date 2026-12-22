@@ -22,7 +22,7 @@ private let fixture = """
 
 private func makeContainer() throws -> ModelContainer {
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
-    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: configuration)
+    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: configuration)
 }
 
 private func importedLibrary() throws -> ModelContainer {
@@ -53,6 +53,91 @@ private func importedLibrary() throws -> ModelContainer {
         #expect(accounts.first { $0.name == "信用卡" }?.creditStatement == statement)
         #expect(accounts.first { $0.name == "信用卡" }?.creditStatementDay == 31)
         #expect(accounts.first { $0.name == "零钱" }?.creditStatement == nil)
+    }
+
+    @Test func cardPostingDatesRoundTripAfterAccountSettingsChange() throws {
+        let source = try makeContainer()
+        let context = ModelContext(source)
+        let account = Account(name: "测试卡", isLiability: true)
+        account.creditStatementDay = 7
+        context.insert(account)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = XiaoqingImporter.exportTimeZone
+        let original = try #require(calendar.date(from: DateComponents(year: 2026, month: 1, day: 7, hour: 23)))
+        let next = try #require(calendar.date(from: DateComponents(year: 2026, month: 1, day: 8)))
+        let future = try #require(calendar.date(from: DateComponents(year: 2100, month: 1, day: 8)))
+        let expense = Transaction(id: "buy", kind: .expense, amount: 900, date: original, sequence: 0, account: account)
+        let refund = Transaction(id: "refund", kind: .refund, amount: 150, date: next, sequence: 1, account: account)
+        expense.cardPostingDate = next
+        refund.cardPostingDate = future
+        context.insert(expense)
+        context.insert(refund)
+        account.creditStatementDay = nil
+        account.isLiability = false
+        try context.save()
+
+        let service = BackupService()
+        let document = try service.exportDocument(from: context)
+        let decoded = try BackupCodec.decode(BackupCodec.encode(document))
+        #expect(decoded.transactions.map(\.cardPostingDate) == [next, future])
+        let restored = ModelContext(try makeContainer())
+        try service.restore(decoded, into: restored)
+        let bills = try LibraryService().loadTransactions(from: restored)
+        #expect(bills.map(\.date) == [original, next])
+        #expect(bills.map(\.effectiveDate) == [original, next])
+        #expect(bills.map(\.cardPostingDate) == [next, future])
+    }
+
+    @Test func v15WithoutCardPostingDatesPreservesOriginalBills() throws {
+        let source = try importedLibrary()
+        let service = BackupService()
+        var legacy = try service.exportDocument(from: ModelContext(source))
+        legacy.version = 15
+        let data = try BackupCodec.encode(legacy)
+        #expect(!String(decoding: data, as: UTF8.self).contains("cardPostingDate"))
+        let restored = try makeContainer()
+        try service.restore(BackupCodec.decode(data), into: ModelContext(restored))
+        let before = try fullSnapshot(from: source)
+        #expect(try fullSnapshot(from: restored) == before)
+    }
+
+    @Test func invalidCardPostingCannotReplaceExistingBills() throws {
+        let source = try importedLibrary()
+        let context = ModelContext(source)
+        let before = try fullSnapshot(from: source)
+        let service = BackupService()
+        let original = try service.exportDocument(from: context)
+        let index = try #require(original.transactions.firstIndex { $0.kind == TransactionKind.expense.rawValue })
+        var entry = original.transactions[index]
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = XiaoqingImporter.exportTimeZone
+        let start = calendar.startOfDay(for: entry.date)
+        entry.cardPostingDate = start
+        var missingAccount = entry
+        missingAccount.accountID = ""
+        var wrongKind = entry
+        wrongKind.kind = TransactionKind.income.rawValue
+        var tooEarly = entry
+        tooEarly.cardPostingDate = start.addingTimeInterval(-1)
+        var delayed = entry
+        delayed.effectiveDate = start.addingTimeInterval(86_400)
+        let period = BackupTransaction(id: "schedule", kind: .repayment, amount: 100, fee: 0, date: entry.date,
+                                       sequence: 200, toAccountID: entry.accountID, installmentPurchaseID: entry.id)
+        for invalid in [[missingAccount], [wrongKind], [tooEarly], [delayed], [entry, period]] {
+            var broken = original
+            broken.transactions = invalid
+            #expect(throws: BackupService.BackupError.invalidBackup("信用卡账单计入日期或关联账单无效")) {
+                try service.replaceLibrary(with: broken, in: context)
+            }
+            #expect(try fullSnapshot(from: source) == before)
+        }
+
+        // 同一个北京时间自然日可按零点保存，即使原消费发生在白天。
+        var valid = original
+        valid.transactions[index] = entry
+        try service.replaceLibrary(with: valid, in: context)
+        let restored = try LibraryService().loadTransactions(from: context)
+        #expect(restored.first { $0.id == entry.id }?.cardPostingDate == start)
     }
 
     /// 验收标准：备份 → 清库 → 恢复 → 数据完全一致。

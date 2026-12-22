@@ -13,7 +13,7 @@ private func day(_ d: Int, hour: Int = 9) -> Date {
     beijingCalendar.date(from: DateComponents(year: 2026, month: 3, day: d, hour: hour))!
 }
 private func makeContainer() throws -> ModelContainer {
-    try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
 }
 private func bill(_ id: String) -> PaymentBill {
     PaymentBill(id: id, source: .alipay, kind: .expense, amount: 1000, date: day(1), counterparty: "商店", item: "商品", sourceCategory: "新分类", paymentMethod: "余额")
@@ -142,7 +142,7 @@ private func bill(_ id: String) -> PaymentBill {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let container = try ModelContainer(
-            for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self,
+            for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self,
             configurations: ModelConfiguration(url: directory.appendingPathComponent("ledger.store"))
         )
         let context = ModelContext(container)
@@ -175,7 +175,7 @@ private func bill(_ id: String) -> PaymentBill {
         after.createdAt = before.createdAt
         #expect(after == before)
         let reopened = try ModelContainer(
-            for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self,
+            for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self,
             configurations: ModelConfiguration(url: directory.appendingPathComponent("ledger.store"))
         )
         var persisted = try BackupService().exportDocument(from: ModelContext(reopened))

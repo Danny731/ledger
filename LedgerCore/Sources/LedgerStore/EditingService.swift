@@ -18,6 +18,7 @@ public struct EditingService: Sendable {
     public func addTransaction(_ draft: TransactionDraft, into context: ModelContext) throws -> Transaction {
         guard draft.kind != .reimbursement else { throw ReimbursementService.Problem.linkedBill }
         guard draft.kind != .loanRecovery else { throw LoanService.Problem.linkedBill }
+        guard draft.kind != .advanceRecovery else { throw AdvanceService.Problem.linked }
         let transaction = try stageTransaction(draft, into: context)
         try context.save()
         return transaction
@@ -25,9 +26,13 @@ public struct EditingService: Sendable {
 
     /// 同模块复合操作可先暂存账单，再与清单删除一起保存。
     func stageTransaction(_ draft: TransactionDraft, into context: ModelContext) throws -> Transaction {
+        try draft.validatePayment()
         try draft.validateForeignExpense()
         let refundTarget = draft.kind == .refund
             ? try draft.refundTargetID.flatMap { try fetchTransaction(id: $0, into: context) } : nil
+        if let target = refundTarget, target.advanceAmount != nil {
+            guard draft.amount > 0, draft.amount <= target.toValue().refundableAmount else { throw AdvanceService.Problem.linked }
+        }
         if let target = refundTarget, target.transactionKind == .expense, !target.reimbursementClaimID.isEmpty {
             try ReimbursementService.validateExpenseChange(target, amount: target.amount, fee: target.fee,
                                                            refunded: (target.refunded ?? 0) + draft.amount, in: context)
@@ -35,6 +40,7 @@ public struct EditingService: Sendable {
         let accounts = try fetchAccounts(into: context)
         let categories = try fetchCategories(into: context)
 
+        try draft.validateAdvance(refunded: 0, hasAccount: accounts[draft.account ?? ""] != nil)
         let sequence = (try context.fetch(FetchDescriptor<Transaction>()).map(\.sequence).max() ?? -1) + 1
 
         let transaction = Transaction(
@@ -57,6 +63,7 @@ public struct EditingService: Sendable {
             book: nil
         )
         transaction.foreignExpense = draft.foreignExpense
+        transaction.advanceAmount = draft.advanceAmount
         context.insert(transaction)
         if let category = draft.category, let flow = flowFor(draft.kind) {
             ensureCategory(named: category, flow: flow, subcategory: draft.subcategory, categories: categories, into: context)
@@ -72,8 +79,26 @@ public struct EditingService: Sendable {
     public func updateTransaction(_ id: String, with draft: TransactionDraft, asOf now: Date = .now,
                                   into context: ModelContext) throws {
         guard let transaction = try fetchTransaction(id: id, into: context) else { return }
+        // 旧账可能存在优惠大于金额的冲减记录。只改备注或分类时保留原值。
+        if draft.kind != transaction.transactionKind || draft.amount != transaction.amount || draft.fee != transaction.fee {
+            try draft.validatePayment()
+        }
         guard draft.kind != .reimbursement, transaction.transactionKind != .reimbursement else {
             throw ReimbursementService.Problem.linkedBill
+        }
+        guard draft.kind != .advanceRecovery, transaction.transactionKind != .advanceRecovery else {
+            throw AdvanceService.Problem.linked
+        }
+        if transaction.advanceAmount != nil {
+            guard draft.kind == .expense, !draft.reimbursable, draft.amount == transaction.amount,
+                  draft.fee == transaction.fee, draft.date == transaction.date,
+                  draft.account == transaction.account?.name, draft.advanceAmount == nil else {
+                throw AdvanceService.Problem.linked
+            }
+        } else if draft.advanceAmount != nil {
+            guard AdvanceLedger.canMark(transaction.toValue(), asOf: now), draft.date <= now else {
+                throw AdvanceService.Problem.invalidExpense
+            }
         }
         guard draft.kind != .loanRecovery, transaction.transactionKind != .loanRecovery else {
             throw LoanService.Problem.linkedBill
@@ -108,9 +133,16 @@ public struct EditingService: Sendable {
                 guard draft.kind == .expense, draft.amount == transaction.amount,
                       draft.account == transaction.account?.name else { throw InstallmentError.linkedBill }
                 if draft.date != transaction.date {
+                    var calendar = Calendar(identifier: .gregorian)
+                    calendar.timeZone = XiaoqingImporter.exportTimeZone
                     for period in periods {
                         guard draft.date <= min(period.date, period.toValue().effectiveDate) else {
                             throw InstallmentError.invalidPurchaseDate
+                        }
+                        if let billedDate = period.installmentBilledDate {
+                            guard calendar.startOfDay(for: draft.date) <= calendar.startOfDay(for: billedDate) else {
+                                throw InstallmentError.invalidPurchaseDate
+                            }
                         }
                         if let paymentID = period.installmentPaymentID {
                             guard let payment = try fetchTransaction(id: paymentID, into: context),
@@ -137,10 +169,27 @@ public struct EditingService: Sendable {
             try ReimbursementService.validateExpenseChange(transaction, amount: draft.amount, fee: draft.fee,
                                                            refunded: transaction.refunded ?? 0, in: context)
         }
+        if transaction.pendingOrderID != nil {
+            let accounts = try fetchAccounts(into: context)
+            guard draft.kind == .expense, let accountName = draft.account, accounts[accountName] != nil,
+                  draft.date == transaction.date || draft.date <= now else {
+                throw PendingOrderService.Problem.linkedBill
+            }
+        }
         let accounts = try fetchAccounts(into: context)
         let categories = try fetchCategories(into: context)
 
+        // 编辑备注等字段时，不把已退出菜单的历史分类重新加入目录。
+        let changedPath = flowFor(transaction.transactionKind) != flowFor(draft.kind)
+            || transaction.category != (draft.category ?? "") || transaction.subcategory != (draft.subcategory ?? "")
         try draft.validateForeignExpense()
+        try draft.validateAdvance(refunded: transaction.refunded ?? 0, hasAccount: accounts[draft.account ?? ""] != nil)
+        // 归属仅适用于原卡、原类型和原日期，单独修改金额、分类或备注时保留。
+        if transaction.cardPostingDate != nil,
+           draft.kind != transaction.transactionKind || draft.account != transaction.account?.name || draft.date != transaction.date {
+            transaction.cardPostingDate = nil
+        }
+        if let advance = draft.advanceAmount { transaction.advanceAmount = advance }
         transaction.foreignExpense = draft.kind == .expense ? (transaction.foreignExpense ?? draft.foreignExpense) : nil
         transaction.transactionKind = draft.kind
         transaction.amount = draft.amount
@@ -158,7 +207,7 @@ public struct EditingService: Sendable {
         transaction.excludedFromBudget = draft.excludedFromBudget
         transaction.reimbursable = draft.reimbursable
 
-        if let category = draft.category, let flow = flowFor(draft.kind) {
+        if changedPath, let category = draft.category, let flow = flowFor(draft.kind) {
             ensureCategory(named: category, flow: flow, subcategory: draft.subcategory, categories: categories, into: context)
         }
         try context.save()
@@ -169,7 +218,9 @@ public struct EditingService: Sendable {
     public func deleteTransaction(_ id: String, into context: ModelContext) throws {
         guard let transaction = try fetchTransaction(id: id, into: context) else { return }
         guard transaction.reimbursementClaimID.isEmpty else { throw ReimbursementService.Problem.linkedBill }
+        guard transaction.advanceSourceID == nil, transaction.advanceAmount == nil else { throw AdvanceService.Problem.linked }
         guard transaction.loanSourceID.isEmpty else { throw LoanService.Problem.linkedBill }
+        guard transaction.pendingOrderID == nil else { throw PendingOrderService.Problem.linkedBill }
         if transaction.transactionKind == .lend, try !LoanService.linkedBills(to: id, in: context).isEmpty {
             throw LoanService.Problem.linkedBill
         }
@@ -282,11 +333,15 @@ public struct EditingService: Sendable {
         public var feePerPeriod: Cents
         /// 兼容显式指定账户的调用。普通分期留空，逐期登记付款账户。
         public var repaymentAccount: String?
+        /// 是否在创建分期时将第 1 期按购买当天计入信用卡账单。
+        public var billFirstPeriodImmediately: Bool
 
-        public init(periodCount: Int, feePerPeriod: Cents, repaymentAccount: String? = nil) {
+        public init(periodCount: Int, feePerPeriod: Cents, repaymentAccount: String? = nil,
+                    billFirstPeriodImmediately: Bool = true) {
             self.periodCount = periodCount
             self.feePerPeriod = feePerPeriod
             self.repaymentAccount = repaymentAccount
+            self.billFirstPeriodImmediately = billFirstPeriodImmediately
         }
     }
 
@@ -337,6 +392,9 @@ public struct EditingService: Sendable {
                     toAccount: card
                 )
                 repayment.installmentPurchaseID = purchase.id
+                if payer == nil && installment.billFirstPeriodImmediately && period == 1 {
+                    repayment.installmentBilledDate = calendar.startOfDay(for: draft.date)
+                }
                 context.insert(repayment)
                 created.append(repayment)
             }
@@ -375,6 +433,108 @@ public struct EditingService: Sendable {
         }
     }
 
+    public func setInstallmentBilledDate(_ periodID: String, date: Date?, into context: ModelContext) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = XiaoqingImporter.exportTimeZone
+        let period = try validatedScheduleForBilling(periodID, billedDate: date, calendar: calendar, in: context)
+        let normalized = date.map { calendar.startOfDay(for: $0) }
+        let autosave = context.autosaveEnabled
+        context.autosaveEnabled = false
+        defer { context.autosaveEnabled = autosave }
+        do {
+            period.installmentBilledDate = normalized
+            try saveInstallmentChanges(context)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    public func billInstallmentPeriods(_ periodIDs: [String], on date: Date, into context: ModelContext) throws {
+        guard !periodIDs.isEmpty else { return }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = XiaoqingImporter.exportTimeZone
+        let normalized = calendar.startOfDay(for: date)
+        let autosave = context.autosaveEnabled
+        context.autosaveEnabled = false
+        defer { context.autosaveEnabled = autosave }
+        do {
+            for periodID in periodIDs {
+                let period = try validatedScheduleForBilling(periodID, billedDate: normalized, calendar: calendar, in: context)
+                period.installmentBilledDate = normalized
+            }
+            try saveInstallmentChanges(context)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    public func updateInstallmentPeriodAmount(_ periodID: String, amount: Cents, fee: Cents,
+                                            applyToSubsequentUnbilled: Bool = false,
+                                            into context: ModelContext) throws {
+        let (newTotal, overflow) = amount.addingReportingOverflow(fee)
+        guard amount >= 0, !overflow, newTotal >= 0 else {
+            throw InstallmentError.invalidPeriodAmount
+        }
+        guard let period = try fetchTransaction(id: periodID, into: context),
+              period.transactionKind == .repayment,
+              !period.installmentPurchaseID.isEmpty,
+              period.account == nil,
+              (try fetchTransaction(id: period.installmentPurchaseID, into: context)) != nil else {
+            throw InstallmentError.linkedBill
+        }
+        if let paymentID = period.installmentPaymentID {
+            guard let payment = try fetchTransaction(id: paymentID, into: context) else {
+                throw InstallmentError.linkedPayment
+            }
+            let otherAssigned = try periodsLinked(to: paymentID, in: context)
+                .filter { $0.id != period.id }
+                .reduce(0 as Cents) { $0 + $1.amount + $1.fee }
+            let (totalLinked, linkedOverflow) = otherAssigned.addingReportingOverflow(newTotal)
+            guard !linkedOverflow, totalLinked <= payment.amount else {
+                throw InstallmentError.linkedPayment
+            }
+        }
+        let autosave = context.autosaveEnabled
+        context.autosaveEnabled = false
+        defer { context.autosaveEnabled = autosave }
+        do {
+            period.amount = amount
+            period.fee = fee
+            if applyToSubsequentUnbilled {
+                let ordered = try installments(purchaseID: period.installmentPurchaseID, in: context)
+                    .sorted { ($0.sequence, $0.id) < ($1.sequence, $1.id) }
+                if let index = ordered.firstIndex(where: { $0.id == period.id }) {
+                    for subsequent in ordered.dropFirst(index + 1)
+                        where subsequent.account == nil && subsequent.installmentBilledDate == nil && subsequent.installmentPaymentID == nil {
+                        subsequent.amount = amount
+                        subsequent.fee = fee
+                    }
+                }
+            }
+            try saveInstallmentChanges(context)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    private func validatedScheduleForBilling(_ periodID: String, billedDate: Date?, calendar: Calendar,
+                                             in context: ModelContext) throws -> Transaction {
+        guard let period = try fetchTransaction(id: periodID, into: context),
+              !period.installmentPurchaseID.isEmpty, period.account == nil,
+              let purchase = try fetchTransaction(id: period.installmentPurchaseID, into: context) else {
+            throw InstallmentError.linkedBill
+        }
+        if let billedDate {
+            guard calendar.startOfDay(for: billedDate) >= calendar.startOfDay(for: purchase.date) else {
+                throw InstallmentError.invalidBilledDate
+            }
+        }
+        return period
+    }
+
     private func periodsLinked(to paymentID: String, in context: ModelContext) throws -> [Transaction] {
         try context.fetch(FetchDescriptor<Transaction>(predicate: #Predicate { $0.installmentPaymentID == paymentID }))
     }
@@ -387,6 +547,8 @@ public struct EditingService: Sendable {
         case linkedBill
         case invalidLinkedPaymentDate
         case invalidPurchaseDate
+        case invalidBilledDate
+        case invalidPeriodAmount
 
         public var errorDescription: String? {
             switch self {
@@ -397,6 +559,8 @@ public struct EditingService: Sendable {
             case .linkedBill: "这笔账单已关联分期计划。请保留原本金及分期账户。"
             case .invalidLinkedPaymentDate: "还款时间须在所关联的分期购买时间当天或之后，且不能晚于现在。"
             case .invalidPurchaseDate: "分期购买时间须在已关联的还款和排期之前或同时。"
+            case .invalidBilledDate: "计入账单日期不能早于分期购买当天。"
+            case .invalidPeriodAmount: "分期本金须为非负金额，且单期合计不能为负。"
             }
         }
     }
@@ -424,10 +588,14 @@ public struct EditingService: Sendable {
         let accounts = try fetchAccounts(into: context)
         guard accounts[name] != nil, accounts[trimmed] == nil else { return }
         let rules = try context.fetch(FetchDescriptor<RecurringRule>())
+        let orders = try context.fetch(FetchDescriptor<PendingOrder>())
         accounts[name]?.name = trimmed
         for rule in rules {
             if rule.account == name { rule.account = trimmed }
             if rule.toAccount == name { rule.toAccount = trimmed }
+        }
+        for order in orders where order.account == name {
+            order.account = trimmed
         }
         try context.save()
     }
@@ -544,22 +712,117 @@ public struct EditingService: Sendable {
             transaction.subcategory = ""
             moved += 1
         }
+        if flow == .expense {
+            for order in try context.fetch(FetchDescriptor<PendingOrder>()) where order.category == name {
+                order.category = target
+                order.subcategory = ""
+            }
+        }
+        // 删除最后一个带初始化标记的分类时，将标记交给保留的分类，避免整套预设重新出现。
+        if category.expensePresetsInstalled == true,
+           !categories.values.contains(where: { $0 !== category && $0.expensePresetsInstalled == true }) {
+            categories.values.first { $0 !== category }?.expensePresetsInstalled = true
+        }
         for subcategory in category.subcategories { context.delete(subcategory) }
         context.delete(category)
         try context.save()
         return moved
     }
 
+    public enum CategoryError: LocalizedError {
+        case invalidName, invalidSelection
+        public var errorDescription: String? {
+            switch self {
+            case .invalidName: "请输入名称，同一分类下的子分类不能重名。"
+            case .invalidSelection: "分类或账单已变化，请重新选择。"
+            }
+        }
+    }
+
+    public func saveSubcategory(original: String?, name: String, symbol: String?, in parent: String,
+                                flow: CategoryFlow, into context: ModelContext) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let category = try fetchCategories(into: context)[CategoryKey(flow: flow, name: parent)] else {
+            throw CategoryError.invalidSelection
+        }
+        guard !trimmed.isEmpty, !category.subcategories.contains(where: { $0.name == trimmed && $0.name != original }) else {
+            throw CategoryError.invalidName
+        }
+        let child: Subcategory
+        if let original {
+            guard let existing = category.subcategories.first(where: { $0.name == original }) else {
+                throw CategoryError.invalidSelection
+            }
+            if trimmed != original {
+                try updateChildReferences(original, to: trimmed, parent: parent, flow: flow, in: context)
+                existing.name = trimmed
+            }
+            child = existing
+        } else {
+            let last = category.subcategories.map(\.sortOrder).max() ?? -1
+            child = Subcategory(name: trimmed, sortOrder: min(last, Int.max - 1) + 1)
+            context.insert(child)
+            child.category = category
+        }
+        child.symbolName = symbol
+        try context.save()
+    }
+
+    public func setSubcategoryOrder(_ names: [String], in parent: String, flow: CategoryFlow,
+                                    into context: ModelContext) throws {
+        guard let category = try fetchCategories(into: context)[CategoryKey(flow: flow, name: parent)],
+              names.count == category.subcategories.count, Set(names).count == names.count,
+              Set(names) == Set(category.subcategories.map(\.name)) else { throw CategoryError.invalidSelection }
+        for child in category.subcategories {
+            child.sortOrder = names.firstIndex(of: child.name)!
+        }
+        try context.save()
+    }
+
     public func deleteSubcategory(named name: String, in parent: String, flow: CategoryFlow, into context: ModelContext) throws {
         let categories = try fetchCategories(into: context)
         guard let category = categories[CategoryKey(flow: flow, name: parent)] else { return }
         guard let subcategory = category.subcategories.first(where: { $0.name == name }) else { return }
-        for transaction in try context.fetch(FetchDescriptor<Transaction>())
-        where transaction.category == parent && transaction.subcategory == name
-            && flowFor(transaction.transactionKind) == flow {
-            transaction.subcategory = ""
-        }
+        try updateChildReferences(name, to: "", parent: parent, flow: flow, in: context)
+        subcategory.category = nil
         context.delete(subcategory)
+        try context.save()
+    }
+
+    private func updateChildReferences(_ name: String, to target: String, parent: String, flow: CategoryFlow,
+                                       in context: ModelContext) throws {
+        let bills = try context.fetch(FetchDescriptor<Transaction>())
+        let rules = try context.fetch(FetchDescriptor<RecurringRule>())
+        for transaction in bills where transaction.category == parent && transaction.subcategory == name
+            && flowFor(transaction.transactionKind) == flow {
+            transaction.subcategory = target
+        }
+        for rule in rules where rule.category == parent && rule.subcategory == name && flowFor(rule.ruleKind) == flow {
+            rule.subcategory = target
+        }
+        if flow == .expense {
+            for order in try context.fetch(FetchDescriptor<PendingOrder>())
+                where order.category == parent && order.subcategory == name {
+                order.subcategory = target
+            }
+        }
+    }
+
+    public func categorizeExpenses(_ ids: Set<String>, category: String, subcategory: String?,
+                                   into context: ModelContext) throws {
+        let categories = try fetchCategories(into: context)
+        guard !ids.isEmpty, let parent = categories[CategoryKey(flow: .expense, name: category)],
+              subcategory == nil || parent.subcategories.contains(where: { $0.name == subcategory }) else {
+            throw CategoryError.invalidSelection
+        }
+        let bills = try context.fetch(FetchDescriptor<Transaction>()).filter { ids.contains($0.id) }
+        guard bills.count == ids.count, bills.allSatisfy({ $0.transactionKind == .expense }) else {
+            throw CategoryError.invalidSelection
+        }
+        for bill in bills {
+            bill.category = category
+            bill.subcategory = subcategory ?? ""
+        }
         try context.save()
     }
 
@@ -595,7 +858,9 @@ public struct EditingService: Sendable {
     ) -> Category {
         let key = CategoryKey(flow: flow, name: name)
         if let existing = categories[key] {
-            if let subcategory, !subcategory.isEmpty, !existing.subcategories.contains(where: { $0.name == subcategory }) {
+            if let subcategory, !subcategory.isEmpty,
+               !(flow == .expense && existing.expensePresetsInstalled == true && ExpenseCatalog.isHistorical(parent: name, child: subcategory)),
+               !existing.subcategories.contains(where: { $0.name == subcategory }) {
                 let sub = Subcategory(name: subcategory)
                 sub.category = existing
                 context.insert(sub)
@@ -644,13 +909,14 @@ public struct TransactionDraft: Sendable, Equatable {
     /// 退款账单指向被退款的那笔支出（按行指纹或 UUID）。
     public var foreignExpense: ForeignExpense?
     public var refundTargetID: String?
+    public var advanceAmount: Cents?
 
     public init(
         kind: TransactionKind, amount: Cents, fee: Cents = 0, date: Date,
         category: String? = nil, subcategory: String? = nil, note: String = "", tags: [String] = [],
         account: String? = nil, toAccount: String? = nil,
         excludedFromStats: Bool = false, excludedFromBudget: Bool = false, reimbursable: Bool = false,
-        refundTargetID: String? = nil, foreignExpense: ForeignExpense? = nil
+        refundTargetID: String? = nil, foreignExpense: ForeignExpense? = nil, advanceAmount: Cents? = nil
     ) {
         self.kind = kind
         self.amount = amount
@@ -666,7 +932,37 @@ public struct TransactionDraft: Sendable, Equatable {
         self.excludedFromBudget = excludedFromBudget
         self.reimbursable = reimbursable
         self.refundTargetID = refundTargetID
+        self.advanceAmount = advanceAmount
         self.foreignExpense = foreignExpense
+    }
+
+    enum PaymentError: LocalizedError, Equatable {
+        case negativeAmount, overflow, discountExceedsAmount
+
+        var errorDescription: String? {
+            switch self {
+            case .negativeAmount: "账单金额不能为负数。"
+            case .overflow: "实际扣款超出可记账范围。"
+            case .discountExceedsAmount: "优惠不能超过账单金额。"
+            }
+        }
+    }
+
+    fileprivate func validatePayment() throws {
+        guard kind.supportsPaymentAdjustment else { return }
+        guard amount >= 0 else { throw PaymentError.negativeAmount }
+        let (paid, overflow) = amount.addingReportingOverflow(fee)
+        guard !overflow else { throw PaymentError.overflow }
+        guard paid >= 0 else { throw PaymentError.discountExceedsAmount }
+    }
+
+    fileprivate func validateAdvance(refunded: Cents, hasAccount: Bool) throws {
+        guard let advanceAmount else { return }
+        guard kind == .expense, hasAccount, !reimbursable else { throw AdvanceService.Problem.invalidExpense }
+        let (paid, overflow) = amount.addingReportingOverflow(fee)
+        guard !overflow, paid > refunded, advanceAmount > 0, advanceAmount <= paid - refunded else {
+            throw AdvanceService.Problem.invalidAmount
+        }
     }
 
     fileprivate func validateForeignExpense() throws {

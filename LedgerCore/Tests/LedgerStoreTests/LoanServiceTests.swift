@@ -12,7 +12,7 @@ import Testing
 
     private func database() throws -> ModelContainer {
         try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self,
-                           RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self,
+                           RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self,
                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
     }
 

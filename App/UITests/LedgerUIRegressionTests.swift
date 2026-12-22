@@ -7,7 +7,7 @@ final class LedgerUIRegressionTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication(bundleIdentifier: "pro.floatingo.ledger.uitesting")
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "--ledger-review-clock"]
         app.launch()
     }
 
@@ -174,6 +174,110 @@ final class LedgerUIRegressionTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["11月18日"].exists)
     }
 
+    private func enterPaymentDigits(_ digits: String, adjusting: Bool = false) {
+        let prefix = adjusting ? "payment.keypad." : "transaction.keypad."
+        for key in digits { app.buttons[prefix + String(key)].tap() }
+    }
+
+    private func paymentValue(_ id: String) -> String {
+        let element = app.descendants(matching: .any)[id].firstMatch
+        XCTAssertTrue(element.waitForExistence(timeout: 4), id)
+        return element.label
+    }
+
+    private func capturePayment(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testAdjustmentDebitPreservesRepaymentPrincipal() {
+        add()
+        app.buttons["transaction.kind.more"].tap()
+        app.buttons["还款"].tap()
+        app.buttons["transaction.account"].tap()
+        app.buttons["测试现金"].tap()
+        app.buttons["transaction.toAccount"].tap()
+        app.buttons["测试卡"].tap()
+        enterPaymentDigits("1000")
+        for key in ["fee", "discount", "debit"] {
+            let control = app.buttons["transaction.adjustment." + key]
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 70)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 43.5)
+        }
+        capturePayment("before-debit")
+        app.buttons["transaction.adjustment.debit"].tap()
+        enterPaymentDigits("995", adjusting: true)
+        XCTAssertTrue(paymentValue("payment.difference").contains("优惠 ¥5.00"))
+        XCTAssertTrue(paymentValue("payment.received").contains("1,000.00"))
+        XCTAssertTrue(paymentValue("payment.debit").contains("995.00"))
+        capturePayment("preview-debit")
+        app.buttons["payment.confirm"].tap()
+        XCTAssertEqual(app.textFields["transaction.amount"].value as? String, "1000")
+        XCTAssertTrue(paymentValue("transaction.adjustment.discount").contains("5.00"))
+        capturePayment("confirmed-debit")
+        app.buttons["保存"].tap()
+        tab("账单")
+        let row = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "实扣 ¥995.00")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.label.contains("1,000.00") && row.label.contains("优惠 ¥5.00"), row.label)
+        row.tap()
+        XCTAssertEqual(app.textFields["transaction.amount"].value as? String, "1000.00")
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("995.00"))
+        cancel()
+    }
+
+    func testAdjustmentDirectAndClearAndChangeKind() {
+        add()
+        enterPaymentDigits("20")
+        app.buttons["transaction.adjustment.discount"].tap()
+        enterPaymentDigits("21", adjusting: true)
+        XCTAssertFalse(app.buttons["payment.confirm"].isEnabled)
+        app.buttons["payment.keypad.delete"].tap()
+        XCTAssertTrue(paymentValue("payment.debit").contains("18.00"))
+        app.buttons["payment.confirm"].tap()
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("18.00"))
+        app.buttons["transaction.adjustment.clear"].tap()
+        app.buttons["transaction.adjustment.fee"].tap()
+        enterPaymentDigits("0.5", adjusting: true)
+        XCTAssertTrue(paymentValue("payment.debit").contains("20.50"))
+        app.buttons["payment.confirm"].tap()
+        XCTAssertTrue(paymentValue("transaction.adjustment.fee").contains("0.50"))
+        app.buttons["transaction.kind.income"].tap()
+        XCTAssertFalse(app.buttons["transaction.adjustment.fee"].exists)
+        app.buttons["transaction.kind.expense"].tap()
+        XCTAssertFalse(app.buttons["transaction.adjustment.clear"].exists)
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("20.00"))
+        cancel()
+    }
+
+    func testAdjustmentTransferAndDraftRestore() {
+        add()
+        app.buttons["transaction.kind.transfer"].tap()
+        app.buttons["transaction.account"].tap()
+        app.buttons["测试现金"].tap()
+        app.buttons["transaction.toAccount"].tap()
+        app.buttons["测试卡"].tap()
+        enterPaymentDigits("300")
+        app.buttons["transaction.adjustment.discount"].tap()
+        enterPaymentDigits("0.02", adjusting: true)
+        XCTAssertTrue(paymentValue("payment.received").contains("300.00"))
+        XCTAssertTrue(paymentValue("payment.debit").contains("299.98"))
+        app.buttons["payment.confirm"].tap()
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("299.98"))
+        app.terminate()
+        app.launchArguments.append("--ledger-restore-quick-draft")
+        app.launch()
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("299.98"))
+        app.buttons["保存"].tap()
+        tab("账单")
+        let line = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "实扣 ¥299.98")).firstMatch
+        XCTAssertTrue(line.waitForExistence(timeout: 5))
+        XCTAssertTrue(line.label.contains("300.00") && line.label.contains("优惠 ¥0.02"), line.label)
+    }
+
     func testEditingGroupedAmountPreservesSubcategoryAndExtraFields() {
         tab("账单")
         let row = app.buttons["bills.bill.fixture-11"]
@@ -181,9 +285,8 @@ final class LedgerUIRegressionTests: XCTestCase {
         row.tap()
         XCTAssertEqual(app.textFields["transaction.amount"].value as? String, "1234.56")
         XCTAssertTrue(app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "测试午餐")).firstMatch.exists)
-        let fee = app.textFields["手续费（负数为优惠）"]
-        reveal(fee)
-        XCTAssertEqual(fee.value as? String, "0.25")
+        XCTAssertTrue(paymentValue("transaction.adjustment.fee").contains("0.25"))
+        XCTAssertTrue(paymentValue("transaction.adjustment.debit").contains("1,234.81"))
         app.buttons["保存"].tap()
         reveal(row)
         XCTAssertTrue(row.exists)
@@ -415,6 +518,36 @@ final class LedgerUIRegressionTests: XCTestCase {
         app.buttons["完成"].tap()
         chart.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.35)).tap()
         XCTAssertTrue(app.buttons["report.bill.fixture-11"].waitForExistence(timeout: 5))
+    }
+
+    func testQuickEntryArithmeticKeypadFrequentChipAndQuickDate() {
+        add()
+        let frequent = app.buttons["transaction.frequent.测试餐饮/测试午餐"]
+        XCTAssertTrue(frequent.waitForExistence(timeout: 5))
+        frequent.tap()
+        XCTAssertEqual(app.staticTexts["transaction.categorySummary"].label, "测试餐饮 › 测试午餐")
+
+        for key in ["1", "2", "+", "3", ".", "5", "-", "1"] {
+            app.buttons["transaction.keypad.\(key)"].tap()
+        }
+        let preview = app.staticTexts["transaction.evaluatedAmount"]
+        XCTAssertTrue(preview.exists)
+        XCTAssertTrue(preview.label.contains("14.50"))
+        app.buttons["transaction.keypad.="].tap()
+        XCTAssertEqual(app.textFields["transaction.amount"].value as? String, "14.50")
+
+        app.buttons["transaction.quickDate"].tap()
+        app.buttons["昨天"].tap()
+        XCTAssertTrue(app.buttons["transaction.quickDate"].label.contains("昨天"))
+
+        app.buttons["transaction.account"].tap()
+        app.buttons["测试现金"].tap()
+        app.buttons["保存"].tap()
+        XCTAssertTrue(app.buttons["addTransaction"].waitForExistence(timeout: 5))
+        tab("账单")
+        let saved = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "−14.50")).firstMatch
+        reveal(saved)
+        XCTAssertTrue(saved.exists)
     }
 
 }

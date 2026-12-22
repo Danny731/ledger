@@ -7,7 +7,7 @@ import Testing
 @Suite @MainActor struct UIAuditStoreTests {
     private func container() throws -> ModelContainer {
         try ModelContainer(for: Account.self, LedgerStore.Category.self, Subcategory.self, Transaction.self, Budget.self,
-                           RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+                           RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
     }
     private var now: Date { Date(timeIntervalSince1970: 1_800_000_000) }
 
@@ -64,7 +64,7 @@ import Testing
     private func database(url: URL? = nil) throws -> ModelContainer {
         let config = url.map { ModelConfiguration(url: $0) } ?? ModelConfiguration(isStoredInMemoryOnly: true)
         return try ModelContainer(for: Account.self, LedgerStore.Category.self, Subcategory.self, Transaction.self,
-                                  Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: config)
+                                  Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: config)
     }
     private func seed(_ context: ModelContext) throws -> ShoppingItem {
         context.insert(Account(name: "购买账户"))
@@ -135,7 +135,7 @@ import Testing
         let url = directory.appendingPathComponent("installment.store")
         func open() throws -> ModelContainer {
             try ModelContainer(for: Account.self, LedgerStore.Category.self, Subcategory.self, Transaction.self,
-                               Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: ModelConfiguration(url: url))
+                               Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: ModelConfiguration(url: url))
         }
         let db = try open(), context = ModelContext(db)
         context.insert(Account(name: "分期卡", isLiability: true))

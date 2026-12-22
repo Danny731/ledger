@@ -5,6 +5,7 @@ import LedgerCore
 /// 两边内容在窄屏放不下时换行；辅助功能字号始终上下排列。
 struct LedgerPair<Leading: View, Trailing: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
+    var alignment: VerticalAlignment = .firstTextBaseline
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let trailing: () -> Trailing
 
@@ -13,7 +14,7 @@ struct LedgerPair<Leading: View, Trailing: View>: View {
             if typeSize.isAccessibilitySize { vertical }
             else {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) { leading(); Spacer(minLength: 8); trailing() }
+                    HStack(alignment: alignment, spacing: 12) { leading(); Spacer(minLength: 8); trailing() }
                     vertical
                 }
             }
@@ -41,12 +42,28 @@ struct LedgerSummaryAmount: View {
     var prominent = false
 
     var body: some View {
-        Text((prominent ? "¥" : "") + LedgerFormat.money(amount))
+        Text(attributedText)
             .font(.system(prominent ? .title : .subheadline, design: .rounded, weight: .semibold))
             .monospacedDigit()
             .lineLimit(prominent ? 1 : nil)
             .minimumScaleFactor(prominent ? 0.45 : 1)
             .fixedSize(horizontal: false, vertical: true)
+            .contentTransition(.numericText())
+            .animation(.snappy(duration: 0.25), value: amount)
+    }
+
+    private var attributedText: AttributedString {
+        let plain = (prominent ? "¥" : "") + LedgerFormat.money(amount)
+        var attributed = AttributedString(plain)
+        guard prominent else { return attributed }
+        if let first = attributed.characters.indices.first {
+            let next = attributed.characters.index(after: first)
+            attributed[first..<next].font = .system(.title3, design: .rounded, weight: .medium)
+        }
+        if let dot = attributed.characters.lastIndex(of: ".") {
+            attributed[dot..<attributed.endIndex].font = .system(.title3, design: .rounded, weight: .semibold)
+        }
+        return attributed
     }
 }
 
@@ -164,6 +181,9 @@ enum LedgerColor {
             return UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
         })
     }
+    static func category(named name: String) -> Color {
+        category(LedgerPalette.categoryIndex(for: name))
+    }
     static func heat(_ intensity: Double, dark: Bool) -> Color {
         let rgb = LedgerPalette.heat(intensity, dark: dark)
         return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
@@ -184,17 +204,26 @@ struct LedgerFlowLayout: Layout {
         }
     }
     private func arrangement(width: CGFloat, subviews: Subviews) -> (size: CGSize, points: [CGPoint], proposals: [ProposedViewSize]) {
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, usedWidth: CGFloat = 0
-        var points: [CGPoint] = [], proposals: [ProposedViewSize] = []
-        for subview in subviews {
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, usedWidth: CGFloat = 0, rowStart = 0
+        var points: [CGPoint] = [], proposals: [ProposedViewSize] = [], sizes: [CGSize] = []
+        func alignRow(endIndex: Int, height: CGFloat) {
+            for idx in rowStart..<endIndex {
+                points[idx].y += (height - sizes[idx].height) / 2
+            }
+        }
+        for (index, subview) in subviews.enumerated() {
             let proposal = ProposedViewSize(width: min(subview.sizeThatFits(.unspecified).width, width), height: nil)
             let size = subview.sizeThatFits(proposal)
-            if x > 0 && x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
-            points.append(CGPoint(x: x, y: y)); proposals.append(proposal)
+            if x > 0 && x + size.width > width {
+                alignRow(endIndex: index, height: rowHeight)
+                x = 0; y += rowHeight + spacing; rowHeight = 0; rowStart = index
+            }
+            points.append(CGPoint(x: x, y: y)); proposals.append(proposal); sizes.append(size)
             usedWidth = max(usedWidth, x + size.width)
             rowHeight = max(rowHeight, size.height)
             x += size.width + spacing
         }
+        alignRow(endIndex: sizes.count, height: rowHeight)
         return (CGSize(width: usedWidth, height: y + rowHeight), points, proposals)
     }
 }
@@ -209,4 +238,66 @@ struct LedgerSegmentedStyle: ViewModifier {
 
 extension View {
     func ledgerSegmentedStyle() -> some View { modifier(LedgerSegmentedStyle()) }
+}
+
+private struct LedgerToastKey: EnvironmentKey {
+    static let defaultValue: (String) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var ledgerToast: (String) -> Void {
+        get { self[LedgerToastKey.self] }
+        set { self[LedgerToastKey.self] = newValue }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var advanceBalances: [String: Cents] = [:]
+    @Entry var categoryIcons: [CategoryIconKey: String] = [:]
+}
+
+extension Dictionary where Key == CategoryIconKey, Value == String {
+    func symbol(flow: CategoryFlow, parent: String, child: String?) -> String {
+        guard let child, !child.isEmpty else { return TransactionCategorySymbol.icon(for: parent) }
+        let key = CategoryIconKey(flow: flow, parent: parent, child: child)
+        return self[key] ?? TransactionCategorySymbol.icon(for: child)
+    }
+}
+
+struct TransactionIconBadge: View {
+    @Environment(\.categoryIcons) private var icons
+    let transaction: LedgerTransaction
+
+    var body: some View {
+        let color = badgeColor
+        Image(systemName: symbol)
+            .font(.body.weight(.medium))
+            .foregroundStyle(color)
+            .frame(width: 36, height: 36)
+            .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityHidden(true)
+    }
+
+    private var symbol: String {
+        switch transaction.kind {
+        case .expense: icons.symbol(flow: .expense, parent: transaction.category ?? "", child: transaction.subcategory)
+        case .income: "arrow.down.left"
+        case .transfer: "arrow.left.arrow.right"
+        case .repayment: "creditcard"
+        case .refund: "arrow.uturn.backward"
+        case .lend: "arrow.up.right"
+        case .borrow, .loanRecovery, .advanceRecovery: "arrow.down.to.line"
+        case .adjustment, .openingBalance: "wallet.bifold"
+        case .reimbursement: "doc.text"
+        }
+    }
+
+    private var badgeColor: Color {
+        switch transaction.kind {
+        case .expense: LedgerColor.category(named: transaction.category ?? "")
+        case .income, .loanRecovery, .advanceRecovery, .reimbursement: LedgerColor.income
+        case .refund: LedgerColor.warning
+        default: LedgerColor.accent
+        }
+    }
 }

@@ -21,11 +21,33 @@ final class AppModel {
     var homePath: [HomeRoute] = []
     var quickEntry: QuickEntryRequest?
     var transactions: [LedgerTransaction] = []
+    var categoryIcons: [CategoryIconKey: String] = [:]
     var accountStates: [AccountState] = []
     var reimbursementStatements: [ReimbursementStatement] = []
+    var advanceStatements: [AdvanceStatement] = []
     var loanStatements: [LoanStatement] = []
+    var pendingOrderStatements: [PendingOrderStatement] = []
     var report: ReplayReport?
+
+    var pendingOrderTotal: Cents { PendingOrderLedger.totalPending(pendingOrderStatements) }
+    var activePendingOrderCount: Int { pendingOrderStatements.filter { $0.status == .pending }.count }
     var now: Date = LedgerClock.now
+    var toastMessage: String?
+    private var toastTask: Task<Void, Never>?
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(.snappy(duration: 0.25)) {
+            toastMessage = message
+        }
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                toastMessage = nil
+            }
+        }
+    }
 
     func openAssets() {
         homePath = []
@@ -42,14 +64,28 @@ final class AppModel {
         self.now = now
         // 定时记账：切前台/刷新时补记漏掉的周期。
         try? RecurringService().catchUp(asOf: now, into: context)
+        do {
+            try ExpenseCatalog.installIfNeeded(in: context)
+            var icons: [CategoryIconKey: String] = [:]
+            for child in try context.fetch(FetchDescriptor<Subcategory>()) {
+                if let symbol = child.symbolName, let parent = child.category, let flow = CategoryFlow(rawValue: parent.flow) {
+                    icons[CategoryIconKey(flow: flow, parent: parent.name, child: child.name)] = symbol
+                }
+            }
+            categoryIcons = icons
+        } catch {
+            showToast("分类加载失败：\(error.localizedDescription)")
+        }
         let service = LibraryService()
         transactions = (try? service.loadTransactions(from: context)) ?? []
         accountStates = (try? service.loadAccountStates(from: context)) ?? []
         reimbursementStatements = (try? ReimbursementService().statements(transactions: transactions, in: context)) ?? []
+        advanceStatements = AdvanceLedger.statements(transactions, asOf: now)
         loanStatements = LoanLedger.statements(transactions, asOf: now)
+        pendingOrderStatements = (try? PendingOrderService().statements(transactions: transactions, in: context)) ?? []
         let excluded = Set(accountStates.filter(\.excludedFromNetWorth).map(\.name))
         // 待还账单（分期排期）不进余额和统计。
-        report = LedgerReplay.run(transactions: LedgerTransaction.effectiveOnly(transactions, asOf: now), excludedFromNetWorth: excluded)
+        report = LedgerReplay.run(transactions: transactions, excludedFromNetWorth: excluded, asOf: now)
     }
 
     var billTransactions: [LedgerTransaction] { transactions.filter { !$0.isInstallmentSchedule } }
@@ -97,6 +133,25 @@ struct RootView: View {
                             }) {
                 quickDraftData = Data()
                 model.reload(context: context)
+            }
+        }
+        .environment(\.advanceBalances, Dictionary(uniqueKeysWithValues: model.advanceStatements.map { ($0.id, $0.outstanding) }))
+        .environment(\.categoryIcons, model.categoryIcons)
+        .environment(\.ledgerToast) { model.showToast($0) }
+        .overlay(alignment: .top) {
+            if let message = model.toastMessage {
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.08)) }
+                    .shadow(color: .black.opacity(0.1), radius: 10, y: 4)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .onAppear {

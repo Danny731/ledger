@@ -3,87 +3,228 @@ import LedgerStore
 import SwiftUI
 
 struct ToolsTab: View {
+    @Environment(\.modelContext) private var context
+    @Environment(\.dynamicTypeSize) private var typeSize
     let model: AppModel
 
     var body: some View {
         let pending = model.reimbursementStatements.reduce(0) { $0 + $1.pending }
         let unclaimed = ReimbursementService.eligible(model.transactions, asOf: model.now).count
-        let outstanding = model.loanStatements.reduce(0) { $0 + $1.outstanding }
+        let outstanding = model.report?.loanReceivable ?? 0
+        let advances = model.report?.advanceReceivable ?? 0
+        let pendingOrders = model.pendingOrderTotal
+        let pendingOrderCount = model.activePendingOrderCount
         let schedules = InstallmentLedger.plans(model.transactions).flatMap { $0.repayments }
             + InstallmentLedger.legacyRepayments(model.transactions)
         let next = schedules.filter { $0.isPending(asOf: model.now) }.map(\.effectiveDate).min()
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
+                            count: typeSize.isAccessibilitySize ? 1 : 2)
 
         NavigationStack {
-            List {
-                Section("账务待办") {
-                    NavigationLink {
-                        ReimbursementsView(model: model)
-                    } label: {
-                        ToolStatus(title: "报销", icon: "doc.text", empty: "暂无待报销",
-                                   value: pending > 0 ? "待到账 ¥\(LedgerFormat.money(pending))" : nil,
-                                   detail: unclaimed > 0 ? "\(unclaimed) 笔待报销" : nil)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("账务待办")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(LedgerColor.secondary)
+                            .padding(.horizontal, 4)
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            NavigationLink {
+                                ReimbursementsView(model: model)
+                            } label: {
+                                ToolCard(
+                                    title: "报销", icon: "doc.text", tint: LedgerColor.accent,
+                                    empty: "暂无待报销",
+                                    value: pending > 0 ? "待到账 ¥\(LedgerFormat.money(pending))" : nil,
+                                    detail: unclaimed > 0 ? "\(unclaimed) 笔待报销" : nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.reimbursements")
+
+                            NavigationLink {
+                                LoansView(model: model)
+                            } label: {
+                                ToolCard(
+                                    title: "借款管理", icon: "arrow.uturn.backward.circle", tint: LedgerColor.income,
+                                    empty: "暂无待收",
+                                    value: outstanding > 0 ? "待收 ¥\(LedgerFormat.money(outstanding))" : nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.loans")
+
+                            NavigationLink {
+                                InstallmentsView(model: model)
+                            } label: {
+                                ToolCard(
+                                    title: "分期管理", icon: "calendar", tint: LedgerColor.warning,
+                                    empty: "暂无待还",
+                                    value: next.map {
+                                        let label = $0 < LedgerFormat.calendar.startOfDay(for: model.now) ? "已到期" : "下次到期"
+                                        return "\(label)\n\(LedgerFormat.date($0))"
+                                    }
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.installments")
+
+                            NavigationLink {
+                                AdvancesView(model: model)
+                            } label: {
+                                ToolCard(title: "垫付管理", icon: "person.2", tint: LedgerColor.category(named: "娱乐"),
+                                         empty: "暂无待收", value: advances > 0 ? "待收 ¥\(LedgerFormat.money(advances))" : nil)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.advances")
+
+                            NavigationLink {
+                                PendingOrdersView(model: model)
+                            } label: {
+                                ToolCard(
+                                    title: "待付订单", icon: "calendar.badge.clock", tint: LedgerColor.expense,
+                                    empty: "暂无待付",
+                                    value: pendingOrders > 0 ? "待付 ¥\(LedgerFormat.money(pendingOrders))" : nil,
+                                    detail: pendingOrderCount > 0 ? "\(pendingOrderCount) 笔待付" : nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.pendingOrders")
+
+                            NavigationLink {
+                                CurrencyConverterView(model: model)
+                            } label: {
+                                ToolCard(
+                                    title: "汇率换算", icon: "arrow.left.arrow.right", tint: LedgerColor.accent,
+                                    empty: "换算与记账", value: nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tools.currency")
+                        }
                     }
-                    .accessibilityIdentifier("tools.reimbursements")
-                    NavigationLink {
-                        LoansView(model: model)
-                    } label: {
-                        ToolStatus(title: "借款管理", icon: "arrow.uturn.backward.circle", empty: "暂无待收",
-                                   value: outstanding > 0 ? "待收 ¥\(LedgerFormat.money(outstanding))" : nil)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("账簿管理")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(LedgerColor.secondary)
+                            .padding(.horizontal, 4)
+                        VStack(spacing: 0) {
+                            managementRow(title: "分类管理", icon: "tag", tint: LedgerColor.category(named: "餐饮")) {
+                                CategoriesTab(model: model)
+                            }
+                            Divider().padding(.leading, 52)
+                            managementRow(title: "定时记账", icon: "clock.arrow.circlepath", tint: LedgerColor.accent) {
+                                RecurringView(onGenerated: { model.reload(context: context) })
+                            }
+                            Divider().padding(.leading, 52)
+                            managementRow(title: "购物清单", icon: "cart", tint: LedgerColor.category(named: "购物")) {
+                                ShoppingListView(onBought: { model.reload(context: context) })
+                            }
+                            Divider().padding(.leading, 52)
+                            managementRow(title: "备份与恢复", icon: "externaldrive", tint: LedgerColor.secondary) {
+                                BackupView(onLibraryChanged: { model.reload(context: context) })
+                            }
+                        }
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.06)) }
                     }
-                    .accessibilityIdentifier("tools.loans")
-                    NavigationLink {
-                        InstallmentsView(model: model)
-                    } label: {
-                        ToolStatus(title: "分期管理", icon: "calendar", empty: "暂无待还",
-                                   value: next.map {
-                                       let label = $0 < LedgerFormat.calendar.startOfDay(for: model.now) ? "已到期" : "下次到期"
-                                       return "\(label)\n\(LedgerFormat.date($0))"
-                                   })
-                    }
-                    .accessibilityIdentifier("tools.installments")
                 }
-                Section {
-                    NavigationLink {
-                        CurrencyConverterView(model: model)
-                    } label: {
-                        Label("汇率换算", systemImage: "arrow.left.arrow.right")
-                            .frame(minHeight: 44)
-                    }
-                    .accessibilityIdentifier("tools.currency")
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("工具")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { AddTransactionButton(model: model) }
             }
         }
     }
+
+    private func managementRow<Destination: View>(title: String, icon: String, tint: Color,
+                                                  @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink(destination: destination) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(tint)
+                    .frame(width: 30, height: 30)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityHidden(true)
+                Text(title).foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LedgerColor.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
-private struct ToolStatus: View {
+private struct ToolCard: View {
     let title: String
     let icon: String
+    let tint: Color
     let empty: String
     let value: String?
     var detail: String? = nil
 
     var body: some View {
-        LedgerPair {
-            Label(title, systemImage: icon)
-        } trailing: {
-            VStack(alignment: .leading, spacing: 3) {
-                if let status = value ?? detail {
-                    Text(status).font(.subheadline.weight(.semibold))
-                        .monospacedDigit().foregroundStyle(LedgerColor.accent)
-                    if value != nil, let detail {
-                        Text(detail).font(.caption).foregroundStyle(LedgerColor.secondary)
-                    }
-                } else {
-                    Text(empty).font(.caption).foregroundStyle(LedgerColor.secondary)
+        let hasActive = value != nil || detail != nil
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 34, height: 34)
+                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                Spacer()
+                if hasActive {
+                    Circle().fill(tint).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
             }
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                if let status = value ?? detail {
+                    Text(status)
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(tint)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if value != nil, let detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(LedgerColor.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(empty)
+                        .font(.caption)
+                        .foregroundStyle(LedgerColor.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
         }
-        .frame(minHeight: 44)
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 122, alignment: .topLeading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18)
+                .strokeBorder(hasActive ? tint.opacity(0.24) : Color.primary.opacity(0.06))
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -236,7 +377,7 @@ private struct ReimbursementExpenseRow: View {
     }
 }
 
-private struct ReimbursementDetail: View {
+struct ReimbursementDetail: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     let model: AppModel
@@ -289,6 +430,8 @@ private struct ReimbursementDetail: View {
                     Section { Button("移除报销单", role: .destructive) { confirmRemoveClaim = true } }
                 }
                 if let error { Text(error).foregroundStyle(LedgerColor.expense) }
+            } else {
+                ContentUnavailableView("找不到报销单", systemImage: "doc")
             }
         }
         .navigationTitle(statement?.title ?? "报销单")

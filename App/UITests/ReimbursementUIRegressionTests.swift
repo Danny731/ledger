@@ -59,6 +59,14 @@ final class ReimbursementUIRegressionTests: XCTestCase {
         let income = readout("bills.summary.收入")
         XCTAssertTrue(expense.label.contains("1,247.42"))
         XCTAssertTrue(income.label.contains("2,000.00"))
+        let receipt = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "报销到账")).firstMatch
+        if !receipt.exists || !receipt.isHittable { app.swipeUp() }
+        XCTAssertTrue(receipt.waitForExistence(timeout: 5))
+        receipt.tap()
+        XCTAssertTrue(app.navigationBars["测试出差"].waitForExistence(timeout: 5))
+        XCTAssertTrue(readout("reimbursements.status").label.contains("已结清"))
+        app.buttons["linkedBill.done"].tap()
+        if !app.buttons["bills.previousMonth"].isHittable { app.swipeDown() }
         app.buttons["bills.previousMonth"].tap()
         XCTAssertTrue(expense.label.contains("0.00"))
 

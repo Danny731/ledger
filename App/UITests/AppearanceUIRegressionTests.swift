@@ -11,7 +11,7 @@ final class AppearanceUIRegressionTests: XCTestCase {
 
     private func launch(dark: Bool, size: String) {
         app = XCUIApplication(bundleIdentifier: "pro.floatingo.ledger.uitesting")
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "--ledger-stress"]
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "--ledger-review-clock", "--ledger-stress"]
         if dark { app.launchArguments.append("--ledger-dark") }
         if size == "ax5" {
             app.launchArguments += ["--ledger-ax5", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]

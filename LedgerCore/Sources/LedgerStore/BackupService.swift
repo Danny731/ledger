@@ -39,6 +39,7 @@ public struct BackupService: Sendable {
         let rules = try context.fetch(FetchDescriptor<RecurringRule>())
         let shoppingItems = try context.fetch(FetchDescriptor<ShoppingItem>(sortBy: [SortDescriptor(\.createdAt)]))
         let claims = try context.fetch(FetchDescriptor<ReimbursementClaim>(sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.id)]))
+        let pendingOrders = try context.fetch(FetchDescriptor<PendingOrder>(sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.id)]))
 
         // SwiftData 模型对象没有稳定的公开 id，导出时按 fetch 顺序分配序号 id；
         // 它只需要在单次备份内一致（用于账单→账户的引用）。
@@ -62,8 +63,8 @@ public struct BackupService: Sendable {
                 flow: CategoryFlow(rawValue: category.flow) ?? .expense,
                 name: category.name, sortOrder: category.sortOrder,
                 subcategories: category.subcategories.sorted { $0.sortOrder < $1.sortOrder }.enumerated().map { subIndex, sub in
-                    BackupSubcategory(id: "cat-\(index)-sub-\(subIndex)", name: sub.name, sortOrder: sub.sortOrder)
-                }
+                    BackupSubcategory(id: "cat-\(index)-sub-\(subIndex)", name: sub.name, sortOrder: sub.sortOrder, symbolName: sub.symbolName)
+                }, expensePresetsInstalled: category.expensePresetsInstalled
             )
         }
         let backupTransactions = transactions.map { transaction in
@@ -84,7 +85,12 @@ public struct BackupService: Sendable {
                 loanSourceID: transaction.loanSourceID.isEmpty ? nil : transaction.loanSourceID,
                 loanRecoveryWasIncome: transaction.loanRecoveryWasIncome ? true : nil,
                 installmentPurchaseID: transaction.installmentPurchaseID.isEmpty ? nil : transaction.installmentPurchaseID,
-                foreignExpense: transaction.foreignExpense, installmentPaymentID: transaction.installmentPaymentID
+                foreignExpense: transaction.foreignExpense, installmentPaymentID: transaction.installmentPaymentID,
+                installmentBilledDate: transaction.installmentBilledDate?.truncatedToMilliseconds,
+                advanceAmount: transaction.advanceAmount, advanceWaived: transaction.advanceWaived,
+                advanceSourceID: transaction.advanceSourceID, advanceWasIncome: transaction.advanceWasIncome,
+                pendingOrderID: transaction.pendingOrderID, pendingOrderWasExpense: transaction.pendingOrderWasExpense,
+                cardPostingDate: transaction.cardPostingDate?.truncatedToMilliseconds
             )
         }
         return BackupDocument(
@@ -110,6 +116,16 @@ public struct BackupService: Sendable {
             reimbursementClaims: claims.map {
                 BackupReimbursementClaim(id: $0.id, title: $0.title, createdAt: $0.createdAt.truncatedToMilliseconds,
                                          closedAt: $0.closedAt?.truncatedToMilliseconds)
+            },
+            pendingOrders: pendingOrders.map {
+                BackupPendingOrder(
+                    id: $0.id, title: $0.title, totalAmount: $0.totalAmount,
+                    expectedDate: $0.expectedDate?.truncatedToMilliseconds,
+                    category: $0.category, subcategory: $0.subcategory, account: $0.account, note: $0.note,
+                    createdAt: $0.createdAt.truncatedToMilliseconds,
+                    closedAt: $0.closedAt?.truncatedToMilliseconds,
+                    cancelledAt: $0.cancelledAt?.truncatedToMilliseconds
+                )
             }
         )
     }
@@ -137,7 +153,7 @@ public struct BackupService: Sendable {
     private func validate(_ document: BackupDocument) throws {
         guard !document.accounts.isEmpty || !document.transactions.isEmpty || !document.categories.isEmpty
                 || !document.budgets.isEmpty || !document.recurringRules.isEmpty || !document.shoppingItems.isEmpty
-                || !document.reimbursementClaims.isEmpty else {
+                || !document.reimbursementClaims.isEmpty || !document.pendingOrders.isEmpty else {
             throw BackupError.emptyBackup
         }
         let accountIDs = Set(document.accounts.map(\.id))
@@ -166,13 +182,28 @@ public struct BackupService: Sendable {
             }
         }
         try validateReimbursements(document)
+        try validatePendingOrders(document)
         try validateLoanRecoveries(document.transactions)
+        try validateAdvances(document.transactions)
         let purchases = Dictionary(uniqueKeysWithValues: document.transactions.filter { $0.kind == TransactionKind.expense.rawValue }.map { ($0.id, $0) })
         let byID = Dictionary(uniqueKeysWithValues: document.transactions.map { ($0.id, $0) })
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = XiaoqingImporter.exportTimeZone
+        let installmentIDs = Set(document.transactions.compactMap(\.installmentPurchaseID))
         var assigned: [String: Cents] = [:]
         for bill in document.transactions {
+            if let posting = bill.cardPostingDate {
+                // 账户类型、账单日可以事后修改，恢复时仅校验这笔账单自身的归属信息。
+                let firstDay = calendar.startOfDay(for: max(bill.date, bill.effectiveDate ?? bill.date))
+                guard bill.kind == TransactionKind.expense.rawValue || bill.kind == TransactionKind.refund.rawValue,
+                      !bill.accountID.isEmpty, !installmentIDs.contains(bill.id), posting >= firstDay else {
+                    throw BackupError.invalidBackup("信用卡账单计入日期或关联账单无效")
+                }
+            }
             guard let purchaseID = bill.installmentPurchaseID else {
-                if bill.installmentPaymentID != nil { throw BackupError.invalidBackup("分期还款关联无效") }
+                if bill.installmentPaymentID != nil || bill.installmentBilledDate != nil {
+                    throw BackupError.invalidBackup("分期还款关联无效")
+                }
                 continue
             }
             guard bill.kind == TransactionKind.repayment.rawValue, let purchase = purchases[purchaseID],
@@ -180,6 +211,12 @@ public struct BackupService: Sendable {
                   bill.accountID != bill.toAccountID,
                   bill.amount >= 0, bill.date >= purchase.date else {
                 throw BackupError.invalidBackup("分期排期与原支出的关联无效")
+            }
+            if let billedDate = bill.installmentBilledDate {
+                guard bill.accountID.isEmpty,
+                      calendar.startOfDay(for: billedDate) >= calendar.startOfDay(for: purchase.date) else {
+                    throw BackupError.invalidBackup("分期计入账单日期无效")
+                }
             }
             if let id = bill.installmentPaymentID {
                 guard let payment = byID[id], payment.kind == TransactionKind.repayment.rawValue,
@@ -195,6 +232,36 @@ public struct BackupService: Sendable {
                 }
                 assigned[id] = total
             }
+        }
+    }
+
+    private func validateAdvances(_ bills: [BackupTransaction]) throws {
+        let invalid = BackupError.invalidBackup("垫付金额或收回记录无效")
+        var remaining: [String: Cents] = [:]
+        let byID = Dictionary(uniqueKeysWithValues: bills.map { ($0.id, $0) })
+        for bill in bills {
+            if let amount = bill.advanceAmount {
+                let (paid, overflow) = bill.amount.addingReportingOverflow(bill.fee)
+                let refunded = max(0, bill.refundedAmount)
+                let waived = bill.advanceWaived ?? 0
+                guard bill.kind == TransactionKind.expense.rawValue, !bill.id.isEmpty,
+                      !bill.accountID.isEmpty, !bill.reimbursable, bill.reimbursementClaimID == nil,
+                      !overflow, paid > refunded, amount > 0, amount <= paid - refunded,
+                      waived >= 0, waived <= amount else { throw invalid }
+                remaining[bill.id] = amount - waived
+            } else if bill.advanceWaived != nil { throw invalid }
+        }
+        for bill in bills {
+            guard bill.kind == TransactionKind.advanceRecovery.rawValue else {
+                guard bill.advanceSourceID == nil, bill.advanceWasIncome == nil else { throw invalid }
+                continue
+            }
+            guard let id = bill.advanceSourceID, let original = byID[id], let limit = remaining[id],
+                  !bill.accountID.isEmpty, bill.toAccountID.isEmpty, bill.amount > 0, bill.amount <= limit,
+                  AdvanceLedger.validDay(bill.date, from: original.date),
+                  AdvanceLedger.validDay(bill.effectiveDate ?? bill.date, from: original.effectiveDate ?? original.date)
+            else { throw invalid }
+            remaining[id] = limit - bill.amount
         }
     }
 
@@ -248,9 +315,43 @@ public struct BackupService: Sendable {
         guard ids.allSatisfy({ id in limits[id] != nil && receipts[id, default: 0] <= limits[id, default: 0] }) else { throw invalid }
     }
 
+    private func validatePendingOrders(_ document: BackupDocument) throws {
+        let orders = document.pendingOrders
+        let invalid = BackupError.invalidBackup("待付订单或关联付款无效")
+        guard Set(orders.map(\.id)).count == orders.count,
+              orders.allSatisfy({
+                  !$0.id.isEmpty
+                      && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      && $0.totalAmount > 0
+                      && !($0.closedAt != nil && $0.cancelledAt != nil)
+              }) else {
+            throw invalid
+        }
+        let ordersByID = Dictionary(uniqueKeysWithValues: orders.map { ($0.id, $0) })
+        for bill in document.transactions {
+            guard let orderID = bill.pendingOrderID else {
+                guard bill.pendingOrderWasExpense == nil else { throw invalid }
+                continue
+            }
+            guard let order = ordersByID[orderID],
+                  order.cancelledAt == nil,
+                  bill.kind == TransactionKind.expense.rawValue,
+                  !bill.accountID.isEmpty else {
+                throw invalid
+            }
+        }
+    }
+
     private func insert(_ document: BackupDocument, into context: ModelContext) {
         for claim in document.reimbursementClaims {
             context.insert(ReimbursementClaim(id: claim.id, title: claim.title, createdAt: claim.createdAt, closedAt: claim.closedAt))
+        }
+        for order in document.pendingOrders {
+            context.insert(PendingOrder(
+                id: order.id, title: order.title, totalAmount: order.totalAmount, expectedDate: order.expectedDate,
+                category: order.category, subcategory: order.subcategory, account: order.account, note: order.note,
+                createdAt: order.createdAt, closedAt: order.closedAt, cancelledAt: order.cancelledAt
+            ))
         }
         for backup in document.shoppingItems {
             let item = ShoppingItem(name: backup.name, estimatedAmount: backup.estimatedAmount, note: backup.note)
@@ -278,9 +379,11 @@ public struct BackupService: Sendable {
             let category = LedgerStore.Category(
                 flow: CategoryFlow(rawValue: backup.flow) ?? .expense, name: backup.name, sortOrder: backup.sortOrder
             )
+            category.expensePresetsInstalled = backup.expensePresetsInstalled
             context.insert(category)
             for sub in backup.subcategories {
                 let subcategory = Subcategory(name: sub.name, sortOrder: sub.sortOrder)
+                subcategory.symbolName = sub.symbolName
                 subcategory.category = category
                 context.insert(subcategory)
             }
@@ -327,6 +430,14 @@ public struct BackupService: Sendable {
             transaction.foreignExpense = backup.foreignExpense
             transaction.installmentPurchaseID = backup.installmentPurchaseID ?? ""
             transaction.installmentPaymentID = backup.installmentPaymentID
+            transaction.installmentBilledDate = backup.installmentBilledDate
+            transaction.advanceAmount = backup.advanceAmount
+            transaction.advanceWaived = backup.advanceWaived
+            transaction.advanceSourceID = backup.advanceSourceID
+            transaction.advanceWasIncome = backup.advanceWasIncome
+            transaction.pendingOrderID = backup.pendingOrderID
+            transaction.pendingOrderWasExpense = backup.pendingOrderWasExpense
+            transaction.cardPostingDate = backup.cardPostingDate
             context.insert(transaction)
         }
     }
@@ -343,6 +454,7 @@ public struct BackupService: Sendable {
         for budget in try context.fetch(FetchDescriptor<Budget>()) { context.delete(budget) }
         for transaction in try context.fetch(FetchDescriptor<Transaction>()) { context.delete(transaction) }
         for claim in try context.fetch(FetchDescriptor<ReimbursementClaim>()) { context.delete(claim) }
+        for order in try context.fetch(FetchDescriptor<PendingOrder>()) { context.delete(order) }
         for subcategory in try context.fetch(FetchDescriptor<Subcategory>()) { context.delete(subcategory) }
         for category in try context.fetch(FetchDescriptor<LedgerStore.Category>()) { context.delete(category) }
         for account in try context.fetch(FetchDescriptor<Account>()) { context.delete(account) }

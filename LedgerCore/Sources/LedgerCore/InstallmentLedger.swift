@@ -48,4 +48,24 @@ public enum InstallmentLedger {
             return bill.note == "第\(period)/\(count)期"
         }.sorted { ($0.effectiveDate, $0.sequence) < ($1.effectiveDate, $1.sequence) }
     }
+
+    public struct UnbilledInstallmentCandidate: Identifiable, Sendable {
+        public let plan: InstallmentPlan
+        public let period: LedgerTransaction
+        public var id: String { period.id }
+    }
+
+    /// Returns each plan's earliest unbilled, unlinked installment schedule for `account`.
+    public static func nextUnbilledPeriods(for account: String, in bills: [LedgerTransaction]) -> [UnbilledInstallmentCandidate] {
+        plans(bills).compactMap { plan in
+            guard plan.purchase.account == account,
+                  let period = plan.repayments.first(where: {
+                      $0.isInstallmentSchedule && $0.installmentBilledDate == nil && $0.installmentPaymentID == nil
+                  }) else { return nil }
+            return UnbilledInstallmentCandidate(plan: plan, period: period)
+        }.sorted {
+            ($0.period.effectiveDate, $0.period.sequence, $0.period.id)
+                < ($1.period.effectiveDate, $1.period.sequence, $1.period.id)
+        }
+    }
 }

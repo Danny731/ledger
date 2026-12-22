@@ -4,7 +4,7 @@ import LedgerCore
 /// 备份文件的顶层结构。带版本号，M4-M9 新增的数据加新字段或新 section，
 /// 恢复旧版本文件时缺失的部分用默认值，保持正向兼容。
 public struct BackupDocument: Sendable, Codable, Equatable {
-    public static let currentVersion = 11
+    public static let currentVersion = 16
     public static let formatName = "ledger-backup"
 
     public var format: String
@@ -20,12 +20,14 @@ public struct BackupDocument: Sendable, Codable, Equatable {
     /// v2 加入：全部购物清单项，旧备份没有时为空。
     public var shoppingItems: [BackupShoppingItem]
     public var reimbursementClaims: [BackupReimbursementClaim]
+    public var pendingOrders: [BackupPendingOrder]
 
     public init(
         format: String = BackupDocument.formatName, version: Int = BackupDocument.currentVersion,
         createdAt: Date = Date.now, accounts: [BackupAccount], categories: [BackupCategory],
         transactions: [BackupTransaction], budgets: [BackupBudget] = [], recurringRules: [BackupRule] = [],
-        shoppingItems: [BackupShoppingItem] = [], reimbursementClaims: [BackupReimbursementClaim] = []
+        shoppingItems: [BackupShoppingItem] = [], reimbursementClaims: [BackupReimbursementClaim] = [],
+        pendingOrders: [BackupPendingOrder] = []
     ) {
         self.format = format
         self.version = version
@@ -37,6 +39,7 @@ public struct BackupDocument: Sendable, Codable, Equatable {
         self.recurringRules = recurringRules
         self.shoppingItems = shoppingItems
         self.reimbursementClaims = reimbursementClaims
+        self.pendingOrders = pendingOrders
     }
 }
 
@@ -45,6 +48,38 @@ public struct BackupReimbursementClaim: Sendable, Codable, Equatable {
     public var title: String
     public var createdAt: Date
     public var closedAt: Date?
+}
+
+public struct BackupPendingOrder: Sendable, Codable, Equatable, Identifiable {
+    public var id: String
+    public var title: String
+    public var totalAmount: Cents
+    public var expectedDate: Date?
+    public var category: String
+    public var subcategory: String
+    public var account: String
+    public var note: String
+    public var createdAt: Date
+    public var closedAt: Date?
+    public var cancelledAt: Date?
+
+    public init(
+        id: String, title: String, totalAmount: Cents, expectedDate: Date? = nil,
+        category: String = "", subcategory: String = "", account: String = "", note: String = "",
+        createdAt: Date, closedAt: Date? = nil, cancelledAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.totalAmount = totalAmount
+        self.expectedDate = expectedDate
+        self.category = category
+        self.subcategory = subcategory
+        self.account = account
+        self.note = note
+        self.createdAt = createdAt
+        self.closedAt = closedAt
+        self.cancelledAt = cancelledAt
+    }
 }
 
 public struct BackupShoppingItem: Sendable, Codable, Equatable {
@@ -123,6 +158,7 @@ extension BackupDocument {
         recurringRules = try container.decodeIfPresent([BackupRule].self, forKey: .recurringRules) ?? []
         shoppingItems = try container.decodeIfPresent([BackupShoppingItem].self, forKey: .shoppingItems) ?? []
         reimbursementClaims = try container.decodeIfPresent([BackupReimbursementClaim].self, forKey: .reimbursementClaims) ?? []
+        pendingOrders = try container.decodeIfPresent([BackupPendingOrder].self, forKey: .pendingOrders) ?? []
     }
 }
 
@@ -164,13 +200,16 @@ public struct BackupCategory: Sendable, Codable, Equatable, Identifiable {
     public var name: String
     public var sortOrder: Int
     public var subcategories: [BackupSubcategory]
+    public var expensePresetsInstalled: Bool?
 
-    public init(id: String, flow: CategoryFlow, name: String, sortOrder: Int = 0, subcategories: [BackupSubcategory] = []) {
+    public init(id: String, flow: CategoryFlow, name: String, sortOrder: Int = 0, subcategories: [BackupSubcategory] = [],
+                expensePresetsInstalled: Bool? = nil) {
         self.id = id
         self.flow = flow.rawValue
         self.name = name
         self.sortOrder = sortOrder
         self.subcategories = subcategories
+        self.expensePresetsInstalled = expensePresetsInstalled
     }
 }
 
@@ -178,11 +217,13 @@ public struct BackupSubcategory: Sendable, Codable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var sortOrder: Int
+    public var symbolName: String?
 
-    public init(id: String, name: String, sortOrder: Int = 0) {
+    public init(id: String, name: String, sortOrder: Int = 0, symbolName: String? = nil) {
         self.id = id
         self.name = name
         self.sortOrder = sortOrder
+        self.symbolName = symbolName
     }
 }
 
@@ -215,6 +256,15 @@ public struct BackupTransaction: Sendable, Codable, Equatable, Identifiable {
     public var foreignExpense: ForeignExpense?
     public var installmentPurchaseID: String?
     public var installmentPaymentID: String?
+    public var installmentBilledDate: Date?
+    public var advanceAmount: Cents?
+    public var advanceWaived: Cents?
+    public var advanceSourceID: String?
+    public var advanceWasIncome: Bool?
+    public var pendingOrderID: String?
+    public var pendingOrderWasExpense: Bool?
+    /// v16 起可单独指定普通消费及退款的信用卡计入日。
+    public var cardPostingDate: Date?
 
     public init(
         id: String, kind: TransactionKind, amount: Cents, fee: Cents, date: Date, sequence: Int,
@@ -224,7 +274,11 @@ public struct BackupTransaction: Sendable, Codable, Equatable, Identifiable {
         excludedFromStats: Bool = false, excludedFromBudget: Bool = false, reimbursable: Bool = false,
         refundedAmount: Cents? = nil, book: String? = nil, reimbursementClaimID: String? = nil,
         loanSourceID: String? = nil, loanRecoveryWasIncome: Bool? = nil, installmentPurchaseID: String? = nil,
-        foreignExpense: ForeignExpense? = nil, installmentPaymentID: String? = nil
+        foreignExpense: ForeignExpense? = nil, installmentPaymentID: String? = nil,
+        installmentBilledDate: Date? = nil, advanceAmount: Cents? = nil, advanceWaived: Cents? = nil,
+        advanceSourceID: String? = nil, advanceWasIncome: Bool? = nil,
+        pendingOrderID: String? = nil, pendingOrderWasExpense: Bool? = nil,
+        cardPostingDate: Date? = nil
     ) {
         self.id = id
         self.kind = kind.rawValue
@@ -249,6 +303,14 @@ public struct BackupTransaction: Sendable, Codable, Equatable, Identifiable {
         self.loanRecoveryWasIncome = loanRecoveryWasIncome
         self.installmentPurchaseID = installmentPurchaseID
         self.installmentPaymentID = installmentPaymentID
+        self.installmentBilledDate = installmentBilledDate
+        self.advanceAmount = advanceAmount
+        self.advanceWaived = advanceWaived
+        self.advanceSourceID = advanceSourceID
+        self.advanceWasIncome = advanceWasIncome
+        self.pendingOrderID = pendingOrderID
+        self.pendingOrderWasExpense = pendingOrderWasExpense
+        self.cardPostingDate = cardPostingDate
         self.foreignExpense = foreignExpense
     }
 }

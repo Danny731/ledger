@@ -51,6 +51,7 @@ public final class Category {
     public var name: String = ""
     public var sortOrder: Int = 0
     public var subcategories: [Subcategory] = []
+    public var expensePresetsInstalled: Bool?
 
     public init(flow: CategoryFlow, name: String, sortOrder: Int = 0) {
         self.flow = flow.rawValue
@@ -64,6 +65,7 @@ public final class Subcategory {
     public var name: String = ""
     public var sortOrder: Int = 0
     public var category: Category? = nil
+    public var symbolName: String?
 
     public init(name: String, sortOrder: Int = 0) {
         self.name = name
@@ -103,6 +105,15 @@ public final class Transaction {
     public var loanRecoveryWasIncome: Bool = false
     public var installmentPurchaseID: String = ""
     public var installmentPaymentID: String?
+    public var installmentBilledDate: Date?
+    /// 单独用于信用卡账单归属。空值按原消费和生效日期计算。
+    public var cardPostingDate: Date?
+    public var advanceAmount: Cents?
+    public var advanceWaived: Cents?
+    public var advanceSourceID: String?
+    public var advanceWasIncome: Bool?
+    public var pendingOrderID: String?
+    public var pendingOrderWasExpense: Bool?
     public var originalCurrency: String?
     public var originalCurrencyAmount: String?
     public var referenceCNYRate: String?
@@ -181,7 +192,12 @@ extension Transaction {
             loanSourceID: loanSourceID.isEmpty ? nil : loanSourceID,
             loanRecoveryWasIncome: loanRecoveryWasIncome ? true : nil,
             installmentPurchaseID: installmentPurchaseID.isEmpty ? nil : installmentPurchaseID,
-            foreignExpense: foreignExpense, installmentPaymentID: installmentPaymentID
+            foreignExpense: foreignExpense, installmentPaymentID: installmentPaymentID,
+            installmentBilledDate: installmentBilledDate,
+            advanceAmount: advanceAmount, advanceWaived: advanceWaived,
+            advanceSourceID: advanceSourceID, advanceWasIncome: advanceWasIncome,
+            pendingOrderID: pendingOrderID, pendingOrderWasExpense: pendingOrderWasExpense,
+            cardPostingDate: cardPostingDate
         )
     }
 }

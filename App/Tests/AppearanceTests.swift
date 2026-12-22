@@ -69,4 +69,14 @@ final class AppearanceTests: XCTestCase {
         }
     }
 
+    func testNamedCategoryIconColorsRemainVisibleInLightAndDark() {
+        let names = ["餐饮", "购物", "交通", "住宿", "日常", "人情", "娱乐", "旅游", "医疗", "工资", "自定义分类"]
+        for dark in [false, true] {
+            for name in names {
+                let color = LedgerPalette.category(LedgerPalette.categoryIndex(for: name), dark: dark)
+                XCTAssertGreaterThanOrEqual(color.contrast(with: .init(dark ? 0x1C1C1E : 0xFFFFFF)), 3, "\(name) dark=\(dark)")
+            }
+        }
+    }
+
 }

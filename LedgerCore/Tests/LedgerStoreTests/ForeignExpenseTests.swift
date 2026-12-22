@@ -22,7 +22,7 @@ import Testing
 
     @Test func actualDebitAndOriginalQuoteSurviveEditAndBackup() throws {
         let container = try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self,
-            Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self,
+            Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let context = container.mainContext
         let editing = EditingService()

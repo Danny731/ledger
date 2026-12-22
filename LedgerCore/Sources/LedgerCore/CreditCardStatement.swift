@@ -25,6 +25,38 @@ public struct CreditCardStatement: Codable, Equatable, Sendable {
         }
     }
 
+    /// 包含当期账单日全天。end 是账单日次日零点，使用 start..<end 判断归属。
+    public static func billingPeriod(containing date: Date, dayOfMonth: Int, calendar: Calendar) -> DateInterval? {
+        guard let (previous, current) = boundaries(containing: date, dayOfMonth: dayOfMonth, calendar: calendar)
+        else { return nil }
+        return DateInterval(start: previous.end, end: current.end)
+    }
+
+    /// 从未调整时的日期计算目标，重复操作仍指向原账单的下一期。
+    public static func nextPeriodStart(for transaction: LedgerTransaction, dayOfMonth: Int, calendar: Calendar) -> Date? {
+        guard transaction.kind == .expense || transaction.kind == .refund else { return nil }
+        return billingPeriod(containing: max(transaction.date, transaction.effectiveDate),
+                             dayOfMonth: dayOfMonth, calendar: calendar)?.end
+    }
+
+    private static func closingDay(in month: Date, day: Int, calendar: Calendar) -> DateInterval? {
+        guard let days = calendar.range(of: .day, in: .month, for: month),
+              let date = calendar.date(byAdding: .day, value: min(day, days.count) - 1, to: month)
+        else { return nil }
+        return calendar.dateInterval(of: .day, for: date)
+    }
+
+    private static func boundaries(containing date: Date, dayOfMonth: Int, calendar: Calendar)
+        -> (DateInterval, DateInterval)? {
+        guard (1...31).contains(dayOfMonth),
+              let month = calendar.dateInterval(of: .month, for: date)?.start,
+              let current = closingDay(in: month, day: dayOfMonth, calendar: calendar) else { return nil }
+        let closed = current.end <= date
+        guard let adjacent = calendar.date(byAdding: .month, value: closed ? 1 : -1, to: month),
+              let other = closingDay(in: adjacent, day: dayOfMonth, calendar: calendar) else { return nil }
+        return closed ? (current, other) : (other, current)
+    }
+
     /// Estimates the latest completed statement from posted activity and known installment plans.
     public static func estimate(for account: String, dayOfMonth: Int, transactions: [LedgerTransaction],
                                 asOf now: Date, calendar: Calendar) -> CreditCardStatement? {
@@ -33,28 +65,8 @@ public struct CreditCardStatement: Codable, Equatable, Sendable {
 
     public static func estimateBalances(for account: String, dayOfMonth: Int, transactions: [LedgerTransaction],
                                         asOf now: Date, calendar: Calendar) -> Estimate? {
-        guard (1...31).contains(dayOfMonth),
-              let month = calendar.dateInterval(of: .month, for: now)?.start else { return nil }
-        func closingDay(in month: Date) -> DateInterval? {
-            guard let days = calendar.range(of: .day, in: .month, for: month),
-                  let date = calendar.date(byAdding: .day, value: min(dayOfMonth, days.count) - 1, to: month)
-            else { return nil }
-            return calendar.dateInterval(of: .day, for: date)
-        }
-        guard let current = closingDay(in: month) else { return nil }
-        let cutoff: DateInterval
-        let next: DateInterval
-        if current.end <= now {
-            cutoff = current
-            guard let nextMonth = calendar.date(byAdding: .month, value: 1, to: month),
-                  let upcoming = closingDay(in: nextMonth) else { return nil }
-            next = upcoming
-        } else {
-            guard let previousMonth = calendar.date(byAdding: .month, value: -1, to: month),
-                  let previous = closingDay(in: previousMonth) else { return nil }
-            cutoff = previous
-            next = current
-        }
+        guard let (cutoff, next) = boundaries(containing: now, dayOfMonth: dayOfMonth, calendar: calendar)
+        else { return nil }
 
         var closedBalance: Cents = 0
         var openBalance: Cents = 0
@@ -62,7 +74,10 @@ public struct CreditCardStatement: Codable, Equatable, Sendable {
         let posted = transactions.filter { $0.date <= now && !$0.isInstallmentSchedule && !$0.isPending(asOf: now) }
         let postedIDs = Set(posted.map(\.id))
         for bill in posted {
-            let isClosed = max(bill.date, bill.effectiveDate) < cutoff.end
+            // 手动顺延的消费或退款已影响账户余额，但可能尚未进入当前周期。
+            let postingDate = bill.cardPeriodDate
+            guard postingDate < next.end else { continue }
+            let isClosed = postingDate < cutoff.end
             for delta in bill.balanceDeltas where delta.account == account {
                 if isClosed { closedBalance += delta.delta } else { openBalance += delta.delta }
             }
@@ -71,20 +86,37 @@ public struct CreditCardStatement: Codable, Equatable, Sendable {
 
         // Replace the financed principal in the purchase with charges allocated to statement cycles.
         for plan in InstallmentLedger.plans(transactions) where plan.purchase.account == account && postedIDs.contains(plan.id) {
+            guard plan.repayments.contains(where: { $0.toAccount == account }) else { continue }
             let purchaseDate = max(plan.purchase.date, plan.purchase.effectiveDate)
             guard let purchaseMonth = calendar.dateInterval(of: .month, for: purchaseDate)?.start,
-                  let purchaseClosing = closingDay(in: purchaseMonth) else { continue }
+                  let purchaseClosing = closingDay(in: purchaseMonth, day: dayOfMonth, calendar: calendar) else { continue }
+            if purchaseDate < cutoff.end { closedBalance += plan.purchase.amount } else { openBalance += plan.purchase.amount }
             let firstMonthOffset = purchaseDate < purchaseClosing.end ? 0 : 1
             for (index, period) in plan.repayments.enumerated() where period.toAccount == account {
                 guard let cycleMonth = calendar.date(byAdding: .month, value: firstMonthOffset + index, to: purchaseMonth),
-                      let cycle = closingDay(in: cycleMonth) else { continue }
-                if purchaseDate < cutoff.end { closedBalance += period.amount } else { openBalance += period.amount }
-                if cycle.end <= cutoff.end {
-                    closedBalance -= period.paidAmount
-                } else if cycle.end <= next.end,
-                          index == 0 || period.effectiveDate <= now || period.installmentPaymentID.map(postedIDs.contains) == true {
-                    // Before close, later installments enter the estimate when due or when a payment is posted.
-                    openBalance -= period.paidAmount
+                      let cycle = closingDay(in: cycleMonth, day: dayOfMonth, calendar: calendar) else { continue }
+                if !period.isInstallmentSchedule {
+                    if cycle.end <= cutoff.end {
+                        closedBalance -= period.paidAmount
+                    } else if cycle.end <= next.end, postedIDs.contains(period.id) {
+                        openBalance -= period.paidAmount
+                    }
+                } else if let billedDate = period.installmentBilledDate {
+                    let billedDay = calendar.startOfDay(for: billedDate)
+                    if billedDay <= now {
+                        if billedDay < cutoff.end {
+                            closedBalance -= period.paidAmount
+                        } else if billedDay < next.end {
+                            openBalance -= period.paidAmount
+                        }
+                    }
+                } else if period.installmentPaymentID.map(postedIDs.contains) == true {
+                    // Legacy linked period without explicit billedDate: allocate by statement cycle.
+                    if cycle.end <= cutoff.end {
+                        closedBalance -= period.paidAmount
+                    } else if cycle.end <= next.end {
+                        openBalance -= period.paidAmount
+                    }
                 }
             }
         }

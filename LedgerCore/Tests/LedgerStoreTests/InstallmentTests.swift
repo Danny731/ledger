@@ -15,7 +15,7 @@ private let installmentFixture = """
 private func makeContainer() throws -> ModelContainer {
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
     return try ModelContainer(
-        for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: configuration
+        for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: configuration
     )
 }
 
@@ -231,5 +231,126 @@ private var beijingCalendar: Calendar {
         #expect(InstallmentLedger.plans(try library.loadTransactions(from: restored)).first?.pending(asOf: now).count == 3)
         try editing.deleteTransaction(created[0].id, into: restored)
         #expect(InstallmentLedger.plans(try library.loadTransactions(from: restored)).isEmpty)
+    }
+
+    @Test func manualAndBatchBillingValidateDatesAndPersistAcrossBackup() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let library = LibraryService()
+        let editing = EditingService()
+        try library.importResult(try XiaoqingImporter().importCSV(installmentFixture), confirmations: [], into: container)
+
+        let oct20 = beijingCalendar.date(from: DateComponents(year: 2026, month: 10, day: 20, hour: 12))!
+        let nov09 = beijingCalendar.date(from: DateComponents(year: 2026, month: 11, day: 9))!
+        let oct19 = beijingCalendar.date(from: DateComponents(year: 2026, month: 10, day: 19))!
+
+        let firstPlan = try editing.addInstallment(
+            TransactionDraft(kind: .expense, amount: 60_000, date: oct20, note: "分期A", account: "信用卡"),
+            installment: .init(periodCount: 3, feePerPeriod: 0), into: context
+        )
+        #expect(firstPlan[1].installmentBilledDate == beijingCalendar.startOfDay(for: oct20))
+        #expect(firstPlan[2].installmentBilledDate == nil)
+
+        let secondPlan = try editing.addInstallment(
+            TransactionDraft(kind: .expense, amount: 30_000, date: oct20, note: "分期B", account: "信用卡"),
+            installment: .init(periodCount: 2, feePerPeriod: 0, billFirstPeriodImmediately: false), into: context
+        )
+        #expect(secondPlan[1].installmentBilledDate == nil)
+
+        // Batch candidates pick the earliest unbilled period for each plan on 信用卡.
+        let candidates = InstallmentLedger.nextUnbilledPeriods(
+            for: "信用卡", in: try library.loadTransactions(from: context)
+        )
+        #expect(candidates.map(\.id) == [secondPlan[1].id, firstPlan[2].id])
+
+        // Rejects date earlier than purchase day atomically across batch.
+        #expect(throws: EditingService.InstallmentError.invalidBilledDate) {
+            try editing.billInstallmentPeriods([firstPlan[2].id, secondPlan[1].id], on: oct19, into: context)
+        }
+        #expect(try library.loadTransactions(from: context).first { $0.id == firstPlan[2].id }?.installmentBilledDate == nil)
+
+        try editing.billInstallmentPeriods([firstPlan[2].id, secondPlan[1].id], on: nov09, into: context)
+        let afterBatch = try library.loadTransactions(from: context)
+        #expect(afterBatch.first { $0.id == firstPlan[2].id }?.installmentBilledDate == nov09)
+        #expect(afterBatch.first { $0.id == secondPlan[1].id }?.installmentBilledDate == nov09)
+
+        // Round-trips through v12 backup.
+        let doc = try BackupCodec.decode(BackupCodec.encode(BackupService().exportDocument(from: context)))
+        #expect(doc.version == BackupDocument.currentVersion)
+        let restored = ModelContext(try makeContainer())
+        try BackupService().replaceLibrary(with: doc, in: restored)
+        #expect(try library.loadTransactions(from: restored) == afterBatch)
+
+        // Can clear billed date when needed.
+        try editing.setInstallmentBilledDate(firstPlan[2].id, date: nil, into: restored)
+        #expect(try library.loadTransactions(from: restored).first { $0.id == firstPlan[2].id }?.installmentBilledDate == nil)
+    }
+
+    @Test func editingInstallmentPeriodAmountUpdatesSelectedAndOptionalSubsequentUnbilled() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let library = LibraryService()
+        let editing = EditingService()
+        try library.importResult(try XiaoqingImporter().importCSV(installmentFixture), confirmations: [], into: container)
+        context.insert(Account(name: "还款借记卡", isLiability: false, sortOrder: 99))
+        try context.save()
+
+        let oct20 = beijingCalendar.date(from: DateComponents(year: 2026, month: 10, day: 20, hour: 12))!
+        let nov09 = beijingCalendar.date(from: DateComponents(year: 2026, month: 11, day: 9))!
+
+        let created = try editing.addInstallment(
+            TransactionDraft(kind: .expense, amount: 80_000, date: oct20, note: "测试改额", account: "信用卡"),
+            installment: .init(periodCount: 4, feePerPeriod: 0), into: context
+        )
+        let purchaseID = created[0].id
+        let p1 = created[1].id
+        let p2 = created[2].id
+        let p3 = created[3].id
+        let p4 = created[4].id
+
+        // Rejects negative principal, negative total, or non-schedule target.
+        #expect(throws: EditingService.InstallmentError.invalidPeriodAmount) {
+            try editing.updateInstallmentPeriodAmount(p2, amount: -100, fee: 0, into: context)
+        }
+        #expect(throws: EditingService.InstallmentError.invalidPeriodAmount) {
+            try editing.updateInstallmentPeriodAmount(p2, amount: 1_000, fee: -2_000, into: context)
+        }
+        #expect(throws: EditingService.InstallmentError.linkedBill) {
+            try editing.updateInstallmentPeriodAmount(purchaseID, amount: 1_000, fee: 0, into: context)
+        }
+
+        // Linked payment capacity is enforced when updating a linked period.
+        let payment = try editing.addTransaction(
+            TransactionDraft(kind: .repayment, amount: 25_000, date: oct20, note: "还款", account: "还款借记卡", toAccount: "信用卡"),
+            into: context
+        )
+        try editing.linkInstallmentPayment(p1, to: payment.id, asOf: nov09, into: context)
+        #expect(throws: EditingService.InstallmentError.linkedPayment) {
+            try editing.updateInstallmentPeriodAmount(p1, amount: 25_000, fee: 100, into: context)
+        }
+        try editing.updateInstallmentPeriodAmount(p1, amount: 22_000, fee: 2_000, into: context)
+
+        // Mark period 3 billed so subsequent sync skips it while still updating period 4.
+        try editing.setInstallmentBilledDate(p3, date: nov09, into: context)
+        try editing.updateInstallmentPeriodAmount(p2, amount: 18_500, fee: 350, applyToSubsequentUnbilled: true, into: context)
+
+        let bills = try library.loadTransactions(from: context)
+        let byID = Dictionary(uniqueKeysWithValues: bills.map { ($0.id, $0) })
+        // Original purchase amount stays untouched.
+        #expect(byID[purchaseID]?.amount == 80_000)
+        // Earlier linked period keeps its own edited values.
+        #expect(byID[p1]?.amount == 22_000)
+        #expect(byID[p1]?.fee == 2_000)
+        // Edited period 2 updates without altering billed state.
+        #expect(byID[p2]?.amount == 18_500)
+        #expect(byID[p2]?.fee == 350)
+        #expect(byID[p2]?.installmentBilledDate == nil)
+        // Billed period 3 is skipped by subsequent sync.
+        #expect(byID[p3]?.amount == 20_000)
+        #expect(byID[p3]?.fee == 0)
+        // Unbilled & unlinked period 4 receives synced values.
+        #expect(byID[p4]?.amount == 18_500)
+        #expect(byID[p4]?.fee == 350)
+        #expect(byID[p4]?.installmentBilledDate == nil)
     }
 }

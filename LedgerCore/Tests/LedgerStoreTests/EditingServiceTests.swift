@@ -22,7 +22,7 @@ private let fixture = """
 
 private func makeContainer() throws -> ModelContainer {
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
-    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: configuration)
+    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: configuration)
 }
 
 private func importedLibrary() throws -> (ModelContainer, ImportResult) {
@@ -94,6 +94,77 @@ private func importedLibrary() throws -> (ModelContainer, ImportResult) {
         // 付款方实付 amount + fee，收款方收到 amount 原值（ADR 0001）。
         #expect(report.balances["零钱"] == 100_000 + 50_000)
         #expect(report.balances["储蓄卡"] == 774_806 - 49_750)
+    }
+
+    @Test func invalidPaymentAmountsFailBeforeCreatingOrEditingBills() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let service = EditingService()
+        let kinds: [TransactionKind] = [.expense, .transfer, .repayment, .lend]
+        #expect(Set(TransactionKind.allCases.filter(\.supportsPaymentAdjustment)) == Set(kinds))
+        let cases: [(Cents, Cents, TransactionDraft.PaymentError)] = [
+            (100, -101, .discountExceedsAmount), (100, .min, .discountExceedsAmount),
+            (.max, 1, .overflow), (-1, 20, .negativeAmount)
+        ]
+        for kind in kinds {
+            let good = TransactionDraft(kind: kind, amount: 100, fee: -100, date: .now)
+            let bill = try service.addTransaction(good, into: context)
+            let original = bill.toValue()
+            #expect(original.paidAmount == 0)
+            for (amount, fee, problem) in cases {
+                let invalid = TransactionDraft(kind: kind, amount: amount, fee: fee, date: good.date,
+                                               category: "不应创建", note: "不应保存")
+                #expect(throws: problem) { try service.addTransaction(invalid, into: context) }
+                #expect(throws: problem) { try service.updateTransaction(bill.id, with: invalid, into: context) }
+                #expect(bill.toValue() == original)
+            }
+        }
+        #expect(try context.fetchCount(FetchDescriptor<Transaction>()) == kinds.count)
+        #expect(try context.fetchCount(FetchDescriptor<LedgerStore.Category>()) == 0)
+        #expect(!context.hasChanges)
+    }
+
+    @Test func editingHistoricalNegativePaymentPreservesItsAmountUnlessExplicitlyCorrected() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let service = EditingService()
+        let old = Transaction(id: "sample", kind: .expense, amount: 100, fee: -150, date: .now, sequence: 0)
+        context.insert(old)
+        try context.save()
+        var draft = TransactionDraft(from: old.toValue())
+        draft.note = "补记备注"
+        draft.category = "历史冲减"
+        try service.updateTransaction(old.id, with: draft, into: context)
+        let saved = try #require(try LibraryService().loadTransactions(from: container).first)
+        #expect(saved.fee == -150 && saved.paidAmount == -50)
+        #expect(saved.note == draft.note && saved.category == draft.category)
+        draft.kind = .lend
+        #expect(throws: TransactionDraft.PaymentError.discountExceedsAmount) {
+            try service.updateTransaction(old.id, with: draft, into: context)
+        }
+        draft.kind = .expense
+        draft.fee = -25
+        try service.updateTransaction(old.id, with: draft, into: context)
+        #expect(old.toValue().paidAmount == 75)
+    }
+
+    @Test func repaymentDiscountChangesDebitButNotPrincipalAndCanBecomeFee() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let service = EditingService()
+        try service.addAccount(name: "支付账户", isLiability: false, into: context)
+        try service.addAccount(name: "信用卡", isLiability: true, into: context)
+        var payment = TransactionDraft(kind: .repayment, amount: 100_000, fee: -500, date: .now,
+                                       account: "支付账户", toAccount: "信用卡")
+        let saved = try service.addTransaction(payment, into: context)
+        let discounted = saved.toValue()
+        #expect(LedgerReplay.run(transactions: [discounted]).balances == ["支付账户": -99_500, "信用卡": 100_000])
+        #expect(LedgerStats.contribution(discounted, to: .expense) == -500)
+        payment.fee = 200
+        try service.updateTransaction(saved.id, with: payment, into: context)
+        let charged = try #require(try LibraryService().loadTransactions(from: container).first)
+        #expect(LedgerReplay.run(transactions: [charged]).balances == ["支付账户": -100_200, "信用卡": 100_000])
+        #expect(LedgerStats.contribution(charged, to: .expense) == 200)
     }
 
     @Test func createsMissingCategoryOnTheFly() throws {

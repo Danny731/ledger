@@ -87,6 +87,7 @@ public struct LibraryService: Sendable {
             && context.fetchCount(FetchDescriptor<RecurringRule>()) == 0
             && context.fetchCount(FetchDescriptor<ShoppingItem>()) == 0
             && context.fetchCount(FetchDescriptor<ReimbursementClaim>()) == 0
+            && context.fetchCount(FetchDescriptor<PendingOrder>()) == 0
     }
 
     private struct CategoryKey: Hashable {

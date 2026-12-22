@@ -56,7 +56,7 @@ public struct ReimbursementService {
 
     public static func eligible(_ bills: [LedgerTransaction], asOf now: Date) -> [LedgerTransaction] {
         bills.filter {
-            $0.kind == .expense && $0.reimbursable && $0.reimbursementClaimID == nil
+            $0.kind == .expense && $0.advanceAmount == nil && $0.reimbursable && $0.reimbursementClaimID == nil
                 && $0.date <= now && !$0.isPending(asOf: now) && $0.netExpense > 0
         }.sorted { ($0.date, $0.sequence, $0.id) > ($1.date, $1.sequence, $1.id) }
     }

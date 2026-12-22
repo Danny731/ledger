@@ -31,6 +31,6 @@ final class RepeatTransactionTests: XCTestCase {
         XCTAssertNotNil(TransactionEntryPolicy.accountHint(kind: needsAccount.kind, account: needsAccount.account,
                                                            toAccount: needsAccount.toAccount, original: nil))
         XCTAssertEqual(TransactionKind.allCases.filter { !TransactionEntryPolicy.canRepeat($0) },
-                       [.refund, .openingBalance, .adjustment, .reimbursement, .loanRecovery])
+                       [.refund, .openingBalance, .adjustment, .reimbursement, .loanRecovery, .advanceRecovery])
     }
 }

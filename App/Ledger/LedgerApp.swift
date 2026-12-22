@@ -9,7 +9,7 @@ struct LedgerApp: App {
         return UITestSupport.container()
         #else
         return try! ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self,
-                                   Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self)
+                                   Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self)
         #endif
     }()
 

@@ -11,6 +11,7 @@ struct CategoriesTab: View {
     @State private var listVersion = 0
     @State private var showNew = false
     @State private var deleting: DeletionRequest?
+    @State private var managing: CategoryRowChoice?
 
     struct DeletionRequest: Identifiable {
         let id = UUID()
@@ -24,16 +25,30 @@ struct CategoriesTab: View {
             ForEach([CategoryFlow.expense, .income], id: \.rawValue) { flow in
                 Section(flow == .expense ? "支出分类" : "收入分类") {
                     ForEach(categories(in: flow)) { choice in
-                        VStack(alignment: .leading, spacing: 4) {
-                            LedgerPair { Text(choice.name) } trailing: {
-                                Text("\(choice.billCount) 笔").font(.caption).foregroundStyle(LedgerColor.secondary)
+                        Button { managing = choice } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: TransactionCategorySymbol.icon(for: choice.name))
+                                    .foregroundStyle(LedgerColor.category(named: choice.name))
+                                    .frame(width: 26)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    LedgerPair { Text(choice.name) } trailing: {
+                                        Text("\(choice.billCount) 笔").font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    }
+                                    if !choice.subcategories.isEmpty {
+                                        Text(choice.subcategories.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    .accessibilityHidden(true)
                             }
-                            if !choice.subcategories.isEmpty {
-                                Text(choice.subcategories.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(LedgerColor.secondary)
-                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .accessibilityElement(children: .combine)
+                        .buttonStyle(.plain)
+                        .accessibilityHint("管理子分类")
                         .accessibilityIdentifier("category.row.\(flow.rawValue)/\(choice.name)")
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) { requestDelete(flow: flow, name: choice.name, count: choice.billCount) } label: {
@@ -57,6 +72,9 @@ struct CategoriesTab: View {
         }
         .sheet(isPresented: $showNew, onDismiss: { model.reload(context: context); reload() }) {
             CategoryEditor(model: model)
+        }
+        .sheet(item: $managing, onDismiss: { model.reload(context: context); reload() }) { choice in
+            SubcategoryManager(parent: choice.name, flow: choice.flow)
         }
         .sheet(item: $deleting, onDismiss: { model.reload(context: context); reload() }) { request in
             CategoryDeletionEditor(request: request, targets: categories(in: request.flow).filter { $0.name != request.name }.map(\.name))
@@ -173,5 +191,159 @@ private struct CategoryDeletionEditor: View {
             .navigationTitle("删除「\(request.name)」").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
         }
+    }
+}
+
+private struct SubcategoryManager: View {
+    struct Item: Identifiable {
+        let name: String
+        let icon: String
+        var id: String { name }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
+    let parent: String
+    let flow: CategoryFlow
+    @State private var items: [Item] = []
+    @State private var editing: Item?
+    @State private var deleting: Item?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(items) { item in
+                        Button { editing = item } label: {
+                            Label(item.name, systemImage: item.icon)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("subcategory.row.\(item.name)")
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button("删除", role: .destructive) { deleting = item }
+                        }
+                    }
+                    .onMove { offsets, index in
+                        var reordered = items
+                        reordered.move(fromOffsets: offsets, toOffset: index)
+                        do {
+                            try EditingService().setSubcategoryOrder(reordered.map(\.name), in: parent, flow: flow, into: context)
+                            items = reordered
+                        } catch { context.rollback(); self.error = error.localizedDescription }
+                    }
+                    Button { editing = Item(name: "", icon: "tag") } label: {
+                        Label("添加子分类", systemImage: "plus.circle")
+                    }
+                    .accessibilityIdentifier("subcategory.add")
+                } footer: {
+                    if !items.isEmpty { Text("点按可修改名称和图标，左滑可删除。") }
+                }
+            }
+            .navigationTitle("\(parent) · 子分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { if items.count > 1 { EditButton() } }
+            }
+            .onAppear(perform: reload)
+            .sheet(item: $editing, onDismiss: reload) { item in
+                SubcategoryEditor(parent: parent, flow: flow, original: item.name,
+                                  name: item.name, icon: item.icon, existing: items.map(\.name))
+            }
+            .alert("删除子分类？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                   presenting: deleting) { item in
+                Button("取消", role: .cancel) {}
+                Button("删除", role: .destructive) {
+                    do {
+                        try EditingService().deleteSubcategory(named: item.name, in: parent, flow: flow, into: context)
+                        reload()
+                    } catch { context.rollback(); self.error = error.localizedDescription }
+                }
+            } message: { item in
+                Text("「\(item.name)」下的账单和定时规则将保留在「\(parent)」下。")
+            }
+            .alert("分类操作失败", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
+    }
+
+    private func reload() {
+        do {
+            let categories = try context.fetch(FetchDescriptor<LedgerStore.Category>())
+            let category = categories.first { $0.flow == flow.rawValue && $0.name == parent }
+            items = (category?.subcategories ?? []).sorted { $0.sortOrder < $1.sortOrder }.map {
+                Item(name: $0.name, icon: $0.symbolName ?? TransactionCategorySymbol.icon(for: $0.name))
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct SubcategoryEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
+    let parent: String
+    let flow: CategoryFlow
+    let original: String
+    @State var name: String
+    @State var icon: String
+    let existing: [String]
+    @State private var error: String?
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var duplicate: Bool { trimmed != original && existing.contains(trimmed) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("子分类名称", text: $name).accessibilityIdentifier("subcategory.name")
+                    if duplicate { Text("该名称已存在。").foregroundStyle(LedgerColor.expense) }
+                    if let error { Text(error).foregroundStyle(LedgerColor.expense) }
+                }
+                Section("图标") {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 8)], spacing: 8) {
+                        symbolButton("tag", label: "标签")
+                        ForEach(ExpenseCatalog.presets.flatMap(\.children), id: \.self) { child in
+                            symbolButton(TransactionCategorySymbol.icon(for: child), label: child)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(original.isEmpty ? "添加子分类" : "编辑子分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        do {
+                            try EditingService().saveSubcategory(original: original.isEmpty ? nil : original, name: trimmed,
+                                                                 symbol: icon, in: parent, flow: flow, into: context)
+                            dismiss()
+                        } catch { context.rollback(); self.error = error.localizedDescription }
+                    }
+                    .disabled(duplicate || trimmed.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func symbolButton(_ symbol: String, label: String) -> some View {
+        Button { icon = symbol } label: {
+            Image(systemName: symbol).font(.title3)
+                .foregroundStyle(icon == symbol ? LedgerColor.accent : LedgerColor.secondary)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(icon == symbol ? LedgerColor.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    if icon == symbol { RoundedRectangle(cornerRadius: 10).stroke(LedgerColor.accent, lineWidth: 1.5) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(icon == symbol ? .isSelected : [])
+        .accessibilityIdentifier("subcategory.icon.\(symbol)")
     }
 }

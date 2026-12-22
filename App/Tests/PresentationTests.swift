@@ -1,8 +1,45 @@
 import XCTest
+import UIKit
 import LedgerCore
 import LedgerStore
 
 final class PresentationTests: XCTestCase {
+    func testPaymentAdjustmentKeepsTheEnteredBasis() throws {
+        let discount = try XCTUnwrap(PaymentAdjustment(method: .discount, value: 500))
+        let fee = try XCTUnwrap(PaymentAdjustment(method: .fee, value: 500))
+        let actual = try XCTUnwrap(PaymentAdjustment(method: .debit, value: 99_500))
+        XCTAssertEqual(discount.fee(for: 100_000), -500)
+        XCTAssertEqual(discount.fee(for: 99_000), -500)
+        XCTAssertEqual(fee.fee(for: 99_000), 500)
+        XCTAssertEqual(actual.fee(for: 100_000), -500)
+        XCTAssertEqual(actual.fee(for: 99_500), 0)
+        XCTAssertEqual(actual.fee(for: 99_000), 500)
+        XCTAssertEqual(PaymentAdjustment.debit(amount: 99_000, fee: 500), 99_500)
+        XCTAssertEqual(try JSONDecoder().decode(PaymentAdjustment.self, from: JSONEncoder().encode(actual)), actual)
+    }
+
+    func testPaymentAdjustmentCentsAndLimits() {
+        XCTAssertEqual(PaymentAdjustment.debit(29_998).fee(for: 30_000), -2)
+        XCTAssertEqual(PaymentAdjustment.debit(0).fee(for: 100), -100)
+        XCTAssertNil(PaymentAdjustment.debit(amount: .max, fee: 1))
+        XCTAssertNil(PaymentAdjustment(method: .discount, value: -5))
+        XCTAssertEqual(PaymentAdjustment.description(fee: -2), "优惠 ¥0.02")
+        XCTAssertEqual(PaymentAdjustment.description(fee: 15), "手续费 ¥0.15")
+    }
+
+    @MainActor func testEveryExpensePresetHasADistinctAvailableSymbol() {
+        let children = ExpenseCatalog.presets.flatMap(\.children)
+        XCTAssertEqual(ExpenseCatalog.presets.count, 11)
+        XCTAssertEqual(children.count, 39)
+        XCTAssertEqual(Set(children), Set(TransactionCategorySymbol.children.keys))
+        XCTAssertEqual(Set(children.map(TransactionCategorySymbol.icon)).count, children.count)
+        for name in children + ExpenseCatalog.presets.map(\.name) {
+            let icon = TransactionCategorySymbol.icon(for: name)
+            XCTAssertNotEqual(icon, "tag", name)
+            XCTAssertNotNil(UIImage(systemName: icon), "\(name) \(icon)")
+        }
+    }
+
     func testBudgetAvailabilityAtLimitAndAfterCredits() {
         XCTAssertEqual(LedgerFormat.budgetAvailability(budget: 150_000, spent: 120_000), "还可用 300.00")
         XCTAssertEqual(LedgerFormat.budgetAvailability(budget: 150_000, spent: 150_000), "还可用 0.00")
@@ -205,6 +242,249 @@ final class PresentationTests: XCTestCase {
         XCTAssertNil(label("朝朝宝", bank: bank))
         XCTAssertNil(label("京东白条", liability: true, bank: bank))
         XCTAssertNil(label("招商银行房贷", liability: true, bank: bank))
+    }
+
+    func testAmountExpressionEvaluatesPlainNumbersAndAddSubtract() {
+        XCTAssertEqual(AmountExpression.evaluate("0"), 0)
+        XCTAssertEqual(AmountExpression.evaluate("12.34"), 1234)
+        XCTAssertEqual(AmountExpression.evaluate("12+3.5"), 1550)
+        XCTAssertEqual(AmountExpression.evaluate("20.00-5.50+1.25"), 1575)
+        XCTAssertEqual(AmountExpression.evaluate("10−2.5"), 750)
+        XCTAssertEqual(AmountExpression.evaluate("10-10"), 0)
+        XCTAssertNil(AmountExpression.evaluate("5-10"))
+        XCTAssertNil(AmountExpression.evaluate("12+"))
+        XCTAssertNil(AmountExpression.evaluate("+12"))
+        XCTAssertNil(AmountExpression.evaluate("12++3"))
+        XCTAssertNil(AmountExpression.evaluate(""))
+        XCTAssertTrue(AmountExpression.hasOperator("12+3"))
+        XCTAssertTrue(AmountExpression.hasOperator("12−3"))
+        XCTAssertFalse(AmountExpression.hasOperator("12.34"))
+    }
+
+    func testFrequentCategoriesRankByCountThenRecencyAndFilterUnavailable() {
+        let calendar = LedgerFormat.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 17, hour: 12))!
+        let d1 = calendar.date(byAdding: .day, value: -1, to: now)!
+        let d2 = calendar.date(byAdding: .day, value: -2, to: now)!
+        let d3 = calendar.date(byAdding: .day, value: -3, to: now)!
+        let bills = [
+            LedgerTransaction(id: "1", kind: .expense, amount: 100, date: d3, sequence: 0, category: "餐饮", subcategory: "三餐"),
+            LedgerTransaction(id: "2", kind: .expense, amount: 100, date: d2, sequence: 1, category: "餐饮", subcategory: "三餐"),
+            LedgerTransaction(id: "3", kind: .expense, amount: 100, date: d1, sequence: 2, category: "交通", subcategory: "地铁"),
+            LedgerTransaction(id: "4", kind: .expense, amount: 100, date: d3, sequence: 3, category: "购物", subcategory: nil),
+            LedgerTransaction(id: "5", kind: .expense, amount: 100, date: d1, sequence: 4, category: "已删", subcategory: nil),
+            LedgerTransaction(id: "6", kind: .expense, amount: 100, date: d1, sequence: 5, category: "餐饮", subcategory: "已删子"),
+            LedgerTransaction(id: "7", kind: .income, amount: 500, date: d1, sequence: 6, category: "工资", subcategory: nil),
+            LedgerTransaction(id: "8", kind: .repayment, amount: 200, date: now.addingTimeInterval(3600), sequence: 7,
+                              effectiveDate: now.addingTimeInterval(3600), category: "餐饮", subcategory: "三餐")
+        ]
+        let available: [String: Set<String>] = ["餐饮": ["三餐"], "交通": ["地铁"], "购物": []]
+        let top = FrequentCategory.top(in: bills, flow: .expense, available: available, asOf: now)
+        XCTAssertEqual(top.map(\.label), ["餐饮 › 三餐", "交通 › 地铁", "购物"])
+    }
+
+    func testMonthProgressComputesBeijingCalendarFractionAndNilOutsideCurrentMonth() {
+        let calendar = LedgerFormat.calendar
+        let nov15 = calendar.date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 10))!
+        XCTAssertEqual(LedgerMonthProgress.fraction(year: 2026, month: 11, asOf: nov15, calendar: calendar)!, 0.5, accuracy: 0.0001)
+        XCTAssertNil(LedgerMonthProgress.fraction(year: 2026, month: 10, asOf: nov15, calendar: calendar))
+    }
+
+    func testPieColorIndicesPreferSemanticColorsAndAvoidCollisions() {
+        let names = ["餐饮", "交通", "购物", "娱乐", "医疗", "住宿", "日常", "其他"]
+        let indices = LedgerPalette.pieColorIndices(for: names)
+        XCTAssertEqual(indices.count, names.count)
+        XCTAssertEqual(Set(indices.prefix(7)).count, 7)
+        XCTAssertEqual(indices[0], LedgerPalette.categoryIndex(for: "餐饮"))
+    }
+
+    func testBillCategoryOptionsPreserveHistoricalAndSharedPaths() {
+        let bills: [LedgerTransaction] = [
+            .init(id: "expense", kind: .expense, amount: 10, date: .now, sequence: 0, category: "购物", subcategory: "日常"),
+            .init(id: "income", kind: .income, amount: 20, date: .now, sequence: 1, category: "购物", subcategory: "转卖"),
+            .init(id: "pay", kind: .repayment, amount: 30, date: .now, sequence: 2, category: "还款"),
+            .init(id: "none", kind: .expense, amount: 40, date: .now, sequence: 3)
+        ]
+        let options = BillCategoryOptions(bills: bills, selection: .init(category: .named("旧类别"), subcategories: ["旧标签"]))
+        XCTAssertTrue(options.hasUncategorized)
+        XCTAssertEqual(options.items.count, 3)
+        XCTAssertEqual(options.item(for: .named("购物"))?.group, .shared)
+        XCTAssertEqual(Set(options.item(for: .named("购物"))?.children ?? []), ["日常", "转卖"])
+        XCTAssertEqual(options.item(for: .named("还款"))?.group, .other)
+        XCTAssertEqual(options.item(for: .named("旧类别"))?.children, ["旧标签"])
+        XCTAssertNil(options.item(for: .named("餐饮")))
+        XCTAssertFalse(BillCategoryOptions(bills: [], selection: .init()).hasUncategorized)
+    }
+
+    func testOnlyCardPeriodsUsePostingDate() throws {
+        let calendar = LedgerFormat.calendar
+        let actual = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 20)))
+        let posted = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        let bill = LedgerTransaction(id: "purchase", kind: .expense, amount: 800, date: actual, sequence: 1,
+                                     account: "卡", cardPostingDate: posted)
+        for mode in [BillPeriod.week, .month, .year, .all] {
+            XCTAssertEqual(mode.date(for: bill), actual)
+        }
+        let periods = BillPeriod.statement.intervals(in: [bill], calendar: calendar, statementDay: 31, current: nil)
+        XCTAssertEqual(periods.first?.start, posted)
+        XCTAssertEqual(BillPeriod.statement.date(for: bill), posted)
+        let filter = BillFilter(days: calendar.startOfDay(for: actual)...calendar.startOfDay(for: actual))
+        XCTAssertEqual(filter.matching([bill], calendar: calendar), [bill])
+    }
+
+    func testAccountPeriodsExposeCurrentEvenWhenEmptyAndAllIncludesLastDay() throws {
+        let calendar = LedgerFormat.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 15))!
+        let oldDate = calendar.date(from: DateComponents(year: 2026, month: 11, day: 7, hour: 23, minute: 59))!
+        let bill = LedgerTransaction(id: "old", kind: .expense, amount: 100, date: oldDate, sequence: 1)
+        XCTAssertEqual(BillPeriod.options(account: false, statementDay: nil), [.week, .month, .year])
+        XCTAssertEqual(BillPeriod.options(account: true, statementDay: nil), [.week, .month, .year, .all])
+        XCTAssertEqual(BillPeriod.options(account: true, statementDay: 7), [.week, .month, .year, .statement, .all])
+        let periods = BillPeriod.statement.intervals(in: [bill], calendar: calendar, statementDay: 7, current: now)
+        XCTAssertEqual(periods.map { BillPeriod.statement.title(for: $0, calendar: calendar) },
+                       ["2026年12月8日–2027年1月7日", "2026年10月8日–11月7日"])
+        let filtered = BillPeriod.statement.intervals(in: [bill], calendar: calendar, statementDay: 7, current: nil)
+        XCTAssertEqual(filtered, [periods[1]])
+        let all = try XCTUnwrap(BillPeriod.all.intervals(in: [bill], calendar: calendar, statementDay: 7, current: now).first)
+        XCTAssertEqual(all.start, calendar.startOfDay(for: oldDate))
+        XCTAssertTrue((all.start..<all.end).contains(oldDate))
+        XCTAssertEqual(BillPeriod.month.intervals(in: [], calendar: calendar, statementDay: nil, current: now).count, 1)
+    }
+
+    func testAccountSubtotalsUseWholeBookReceiptsBeforeFiltering() {
+        let calendar = LedgerFormat.calendar
+        let date = calendar.date(from: DateComponents(year: 2026, month: 11, day: 10))!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 14))!
+        let purchase = LedgerTransaction(id: "travel", kind: .expense, amount: 20_000, date: date, sequence: 0,
+                                         account: "信用卡", reimbursable: true, refundedAmount: 300, reimbursementClaimID: "trip")
+        let receipt = LedgerTransaction(id: "receipt", kind: .reimbursement, amount: 10_000, date: now, sequence: 1,
+                                        account: "钱包", reimbursementClaimID: "trip")
+        let meal = LedgerTransaction(id: "meal", kind: .expense, amount: 2_000, date: date, sequence: 2,
+                                     account: "信用卡", advanceAmount: 1_500)
+        let repayment = LedgerTransaction(id: "pay", kind: .repayment, amount: 30_000, fee: 50, date: date, sequence: 3,
+                                          account: "钱包", toAccount: "信用卡")
+        let future = LedgerTransaction(id: "future", kind: .expense, amount: 100, date: date, sequence: 4,
+                                       effectiveDate: now.addingTimeInterval(1), account: "信用卡")
+        let bills = [purchase, receipt, meal, repayment, future]
+        let index = BillSummaryIndex(effective: LedgerTransaction.effectiveOnly(bills, asOf: now))
+        let card = BillFilter(account: "信用卡").matching(bills, calendar: calendar)
+        XCTAssertEqual(index.totals(for: card), BillGroupSummary(expense: 10_250, income: 0))
+        XCTAssertEqual(index.totals(for: [purchase]).compactText, "支 97.00")
+        XCTAssertEqual(index.totals(for: [repayment]).compactText, "支 0.50")
+        XCTAssertNil(index.totals(for: [future, receipt]).compactText)
+    }
+
+    func testBillGroupSummaryFollowsEffectiveReportRules() {
+        let calendar = LedgerFormat.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 17, hour: 12))!
+        let bills = [
+            LedgerTransaction(id: "e1", kind: .expense, amount: 500, fee: 50, date: now, sequence: 0, refundedAmount: 100),
+            LedgerTransaction(id: "t1", kind: .transfer, amount: 1000, fee: 20, date: now, sequence: 1),
+            LedgerTransaction(id: "i1", kind: .income, amount: 800, date: now, sequence: 2),
+            LedgerTransaction(id: "ex", kind: .expense, amount: 300, date: now, sequence: 3, excludedFromStats: true),
+            LedgerTransaction(id: "p1", kind: .repayment, amount: 400, fee: 30, date: now, sequence: 4, effectiveDate: now.addingTimeInterval(600))
+        ]
+        let summary = BillGroupSummary.summarize(bills, asOf: now)
+        XCTAssertEqual(summary, BillGroupSummary(expense: 470, income: 800))
+        XCTAssertEqual(summary.compactText, "支 4.70 · 收 8.00")
+        XCTAssertNil(BillGroupSummary(expense: 0, income: 0).compactText)
+    }
+
+    func testLinkedBillDestinationMapsRecoveriesAndReimbursementsOnlyWhenLinked() {
+        let now = Date()
+        let advance = LedgerTransaction(id: "a1", kind: .advanceRecovery, amount: 100, date: now, sequence: 0, advanceSourceID: "exp-1")
+        let loan = LedgerTransaction(id: "l1", kind: .loanRecovery, amount: 200, date: now, sequence: 1, loanSourceID: "loan-1")
+        let reimbursement = LedgerTransaction(id: "r1", kind: .reimbursement, amount: 300, date: now, sequence: 2, reimbursementClaimID: "claim-1")
+
+        XCTAssertEqual(LinkedBillDestination(advance), .advance("exp-1"))
+        XCTAssertEqual(LinkedBillDestination(loan), .loan("loan-1"))
+        XCTAssertEqual(LinkedBillDestination(reimbursement), .reimbursement("claim-1"))
+
+        XCTAssertNil(LinkedBillDestination(LedgerTransaction(id: "a0", kind: .advanceRecovery, amount: 100, date: now, sequence: 3)))
+        XCTAssertNil(LinkedBillDestination(LedgerTransaction(id: "l0", kind: .loanRecovery, amount: 100, date: now, sequence: 4, loanSourceID: "")))
+        XCTAssertNil(LinkedBillDestination(LedgerTransaction(id: "r0", kind: .reimbursement, amount: 100, date: now, sequence: 5)))
+        XCTAssertNil(LinkedBillDestination(LedgerTransaction(id: "e1", kind: .expense, amount: 100, date: now, sequence: 6, advanceAmount: 50)))
+        XCTAssertNil(LinkedBillDestination(LedgerTransaction(id: "i1", kind: .income, amount: 100, date: now, sequence: 7)))
+    }
+
+    func testBillFilterDatePresetsAndMatching() throws {
+        let calendar = LedgerFormat.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 17, hour: 15))!
+
+        let last7 = BillFilterDatePreset.last7Days.range(asOf: now, calendar: calendar)
+        XCTAssertEqual(last7.lowerBound, calendar.date(from: DateComponents(year: 2026, month: 11, day: 11))!)
+        XCTAssertEqual(last7.upperBound, calendar.date(from: DateComponents(year: 2026, month: 11, day: 17))!)
+
+        let last30 = BillFilterDatePreset.last30Days.range(asOf: now, calendar: calendar)
+        XCTAssertEqual(last30.lowerBound, calendar.date(from: DateComponents(year: 2026, month: 10, day: 19))!)
+        XCTAssertEqual(last30.upperBound, calendar.date(from: DateComponents(year: 2026, month: 11, day: 17))!)
+
+        let thisMonth = BillFilterDatePreset.thisMonth.range(asOf: now, calendar: calendar)
+        XCTAssertEqual(thisMonth.lowerBound, calendar.date(from: DateComponents(year: 2026, month: 11, day: 1))!)
+        XCTAssertEqual(thisMonth.upperBound, calendar.date(from: DateComponents(year: 2026, month: 11, day: 30))!)
+
+        let lastMonth = BillFilterDatePreset.lastMonth.range(asOf: now, calendar: calendar)
+        XCTAssertEqual(lastMonth.lowerBound, calendar.date(from: DateComponents(year: 2026, month: 10, day: 1))!)
+        XCTAssertEqual(lastMonth.upperBound, calendar.date(from: DateComponents(year: 2026, month: 10, day: 31))!)
+
+        let thisYear = BillFilterDatePreset.thisYear.range(asOf: now, calendar: calendar)
+        XCTAssertEqual(thisYear.lowerBound, calendar.date(from: DateComponents(year: 2026, month: 1, day: 1))!)
+        XCTAssertEqual(thisYear.upperBound, calendar.date(from: DateComponents(year: 2026, month: 12, day: 31))!)
+
+        XCTAssertEqual(BillFilterDatePreset.matching(last7, asOf: now, calendar: calendar), .last7Days)
+        XCTAssertEqual(BillFilterDatePreset.matching(thisMonth, asOf: now, calendar: calendar), .thisMonth)
+        XCTAssertEqual(BillFilterDatePreset.matching(thisYear, asOf: now, calendar: calendar), .thisYear)
+        XCTAssertNil(BillFilterDatePreset.matching(last30.lowerBound...last7.lowerBound, asOf: now, calendar: calendar))
+    }
+
+    func testBillFilterAccountOptionsPreserveOrderAndGroupAccounts() {
+        let states = [
+            AccountState(name: "招商借记", isLiability: false, excludedFromNetWorth: false),
+            AccountState(name: "招行信用卡", isLiability: true, excludedFromNetWorth: false),
+            AccountState(name: "零钱", isLiability: false, excludedFromNetWorth: false),
+            AccountState(name: "旧钱包", isLiability: false, excludedFromNetWorth: false, isInactive: true)
+        ]
+        let bills = [
+            LedgerTransaction(id: "b1", kind: .expense, amount: 100, date: .now, sequence: 0, account: "历史现金"),
+            LedgerTransaction(id: "b2", kind: .transfer, amount: 200, date: .now, sequence: 1, account: "零钱", toAccount: "招行信用卡")
+        ]
+        let options = BillFilterAccountOptions(accountStates: states, transactions: bills, selected: "已删账户")
+
+        XCTAssertEqual(options.items(in: .asset).map(\.name), ["招商借记", "零钱"])
+        XCTAssertEqual(options.items(in: .liability).map(\.name), ["招行信用卡"])
+        XCTAssertEqual(options.items(in: .inactive).map(\.name), ["旧钱包"])
+        XCTAssertEqual(options.items(in: .historical).map(\.name), ["历史现金", "已删账户"])
+        XCTAssertEqual(options.state(for: "招行信用卡")?.isLiability, true)
+        XCTAssertNil(options.state(for: "历史现金"))
+    }
+
+    func testBillFilterSummaryChipsAndSingleFieldRemoval() {
+        let calendar = LedgerFormat.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 17))!
+        let range = BillFilterDatePreset.last30Days.range(asOf: now, calendar: calendar)
+        let filter = BillFilter(
+            days: range,
+            account: "招行卡",
+            category: .named("餐饮"),
+            subcategories: ["零食", "三餐"],
+            kind: .expense,
+            tag: "旅行"
+        )
+
+        let chips = BillFilterSummary.chips(for: filter, asOf: now, calendar: calendar)
+        let expectedSub = ["零食", "三餐"].sorted { $0.localizedStandardCompare($1) == .orderedAscending }.joined(separator: "、")
+        XCTAssertEqual(chips.map(\.field), [.days, .account, .category, .kind, .tag])
+        XCTAssertEqual(chips.map(\.title), ["近30天", "账户 招行卡", "餐饮 / \(expectedSub)", "支出", "#旅行"])
+
+        let withoutCategory = BillFilterSummary.removing(.category, from: filter)
+        XCTAssertNil(withoutCategory.category)
+        XCTAssertTrue(withoutCategory.subcategories.isEmpty)
+        XCTAssertEqual(withoutCategory.account, "招行卡")
+
+        let withoutDays = BillFilterSummary.removing(.days, from: withoutCategory)
+        XCTAssertNil(withoutDays.days)
+        XCTAssertEqual(withoutDays.kind, .expense)
+        XCTAssertEqual(withoutDays.tag, "旅行")
     }
 
 }

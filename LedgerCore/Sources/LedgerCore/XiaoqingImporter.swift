@@ -262,7 +262,7 @@ public struct XiaoqingImporter: Sendable {
                         subcategoryUsage[key, default: [:]][subcategory, default: 0] += 1
                     }
                 }
-            case .transfer, .refund, .lend, .borrow, .reimbursement, .loanRecovery:
+            case .transfer, .refund, .lend, .borrow, .reimbursement, .loanRecovery, .advanceRecovery:
                 break
             }
 

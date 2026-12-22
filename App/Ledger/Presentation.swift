@@ -15,7 +15,7 @@ enum LedgerFormat {
         (cents < 0 ? "-" : "") + money(magnitude: cents.magnitude)
     }
 
-    private static func money(magnitude: UInt) -> String {
+    static func money(magnitude: UInt) -> String {
         let whole = String(magnitude / 100)
         let grouped = whole.reversed().enumerated().map { index, digit in
             (index > 0 && index % 3 == 0 ? "," : "") + String(digit)
@@ -61,6 +61,7 @@ enum LedgerFormat {
         case .adjustment: "余额调整"
         case .reimbursement: "报销到账"
         case .loanRecovery: "本金收回"
+        case .advanceRecovery: "垫付收回"
         }
     }
 
@@ -399,6 +400,34 @@ enum LedgerPalette {
         case (.secondary, true): RGB(0xBABAC1)
         }
     }
+    static func categoryIndex(for name: String) -> Int {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "餐饮", "三餐", "柴米油盐", "食材", "零食", "奶茶咖啡": return 2
+        case "购物", "人情": return 3
+        case "交通", "旅游": return 5
+        case "住宿", "住房", "居住", "会员/通讯", "通讯": return 0
+        case "医疗", "工资", "薪资": return 1
+        case "娱乐": return 4
+        case "日常": return 6
+        default:
+            var hash: UInt64 = 14695981039346656037
+            for byte in name.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            return Int(hash % 7)
+        }
+    }
+    static func pieColorIndices(for names: [String]) -> [Int] {
+        var used: Set<Int> = []
+        return names.map { name in
+            if used.count >= 7 { used.removeAll() }
+            let preferred = categoryIndex(for: name)
+            let chosen = !used.contains(preferred) ? preferred : (0..<7).first { !used.contains($0) } ?? preferred
+            used.insert(chosen)
+            return chosen
+        }
+    }
     static func category(_ index: Int, dark: Bool) -> RGB {
         let values = dark ? [0x83BCFF, 0x75DF9F, 0xF6C66C, 0xFF8A90, 0xC3A6FF, 0x69D5E8, 0xFF9ED0]
                           : [0x005BBB, 0x137A3D, 0x895000, 0xB4232D, 0x6D3BB5, 0x006B78, 0x725100]
@@ -424,7 +453,7 @@ enum TransactionEntryPolicy {
     static func canRepeat(_ kind: TransactionKind) -> Bool {
         switch kind {
         case .expense, .income, .transfer, .repayment, .lend, .borrow: true
-        case .refund, .openingBalance, .adjustment, .reimbursement, .loanRecovery: false
+        case .refund, .openingBalance, .adjustment, .reimbursement, .loanRecovery, .advanceRecovery: false
         }
     }
 
@@ -451,7 +480,7 @@ enum TransactionEntryPolicy {
         let names = Set(accounts.map(\.name))
         return transactions.filter {
             $0.kind == .expense && $0.date <= now && !$0.isPending(asOf: now)
-                && ($0.refundedAmount ?? 0) < $0.amount && $0.account.map(names.contains) == true
+                && $0.refundableAmount > 0 && $0.account.map(names.contains) == true
         }.sorted { ($0.date, $0.sequence) > ($1.date, $1.sequence) }
     }
 
@@ -476,5 +505,545 @@ enum LedgerClock {
         }
         #endif
         return .now
+    }
+}
+
+struct CategoryIconKey: Hashable {
+    let flow: CategoryFlow
+    let parent: String
+    let child: String
+}
+
+enum TransactionCategorySymbol {
+    static let children = [
+        "三餐": "fork.knife.circle", "奶茶咖啡": "cup.and.saucer", "饮料": "waterbottle",
+        "食材": "carrot", "零食": "popcorn", "聚餐": "person.3",
+        "数码": "desktopcomputer", "谷子": "star.square.on.square", "服饰鞋帽": "tshirt", "家电": "washer",
+        "打车": "car.side", "共享单车": "bicycle", "公交地铁": "bus", "火车": "train.side.front.car",
+        "飞机": "airplane.departure", "游戏": "gamecontroller", "文娱活动": "theatermasks",
+        "休闲娱乐": "figure.bowling", "通讯费": "antenna.radiowaves.left.and.right", "会员订阅": "crown",
+        "房租": "key", "物业水电": "bolt.circle", "保洁": "bubbles.and.sparkles", "酒店": "bed.double",
+        "日用品": "basket", "家居用品": "sofa", "快递": "shippingbox", "个人护理": "scissors",
+        "生活服务": "wrench.and.screwdriver", "孝心": "heart", "送礼": "gift",
+        "红包随礼": "envelope", "请客": "person.2", "药品": "pills", "看病": "stethoscope",
+        "体检": "heart.text.square", "签证证件": "person.text.rectangle", "景点门票": "ticket",
+        "旅行服务": "suitcase.rolling"
+    ]
+
+    static func icon(for name: String) -> String {
+        switch name {
+        case "餐饮": "fork.knife"
+        case "购物": "bag"
+        case "交通": "tram"
+        case "住宿", "住房", "居住": "house"
+        case "日常": "sun.max"
+        case "人情": "heart.circle"
+        case "娱乐": "play.circle"
+        case "旅游": "airplane"
+        case "医疗": "cross.case"
+        case "会员/通讯", "通讯": "iphone"
+        case "工资", "薪资": "banknote"
+        case "柴米油盐": "cabinet"
+        case "其他": "ellipsis.circle"
+        default: children[name] ?? "tag"
+        }
+    }
+}
+
+/// 金额变动时保留最后指定的值。落库时只保存原金额和带符号的差额。
+enum PaymentAdjustment: Codable, Equatable {
+    case difference(Cents)
+    case debit(Cents)
+
+    enum Method: String, CaseIterable, Identifiable {
+        case discount = "优惠", fee = "手续费", debit = "实际扣款"
+        var id: Self { self }
+        var identifier: String {
+            switch self {
+            case .discount: "discount"
+            case .fee: "fee"
+            case .debit: "debit"
+            }
+        }
+    }
+
+    init?(method: Method, value: Cents) {
+        guard value >= 0 else { return nil }
+        switch method {
+        case .discount: self = .difference(-value)
+        case .fee: self = .difference(value)
+        case .debit: self = .debit(value)
+        }
+    }
+
+    func fee(for amount: Cents) -> Cents? {
+        switch self {
+        case .difference(let fee): return fee
+        case .debit(let paid):
+            guard paid >= 0, amount >= 0 else { return nil }
+            return paid - amount
+        }
+    }
+
+    static func debit(amount: Cents, fee: Cents) -> Cents? {
+        let (paid, overflow) = amount.addingReportingOverflow(fee)
+        return overflow ? nil : paid
+    }
+
+    static func description(fee: Cents) -> String {
+        if fee == 0 { return "无手续费或优惠" }
+        return (fee < 0 ? "优惠 ¥" : "手续费 ¥") + LedgerFormat.money(magnitude: fee.magnitude)
+    }
+
+    static func principalTitle(for kind: TransactionKind) -> String {
+        switch kind {
+        case .repayment: "还款金额"
+        case .transfer: "转账金额"
+        case .lend: "借出本金"
+        default: "原金额"
+        }
+    }
+}
+
+/// 记账金额输入支持纯数字与加减算式，结果非负且精确到分。
+enum AmountExpression {
+    static func hasOperator(_ input: String) -> Bool {
+        input.contains("+") || input.contains("-") || input.contains("−")
+    }
+
+    static func evaluate(_ input: String) -> Cents? {
+        let normalized = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+        guard !normalized.isEmpty else { return nil }
+        if !hasOperator(normalized) { return Money.parse(normalized) }
+
+        var operands: [Cents] = []
+        var operators: [Character] = []
+        var current = ""
+        for ch in normalized {
+            if ch == "+" || ch == "-" {
+                guard !current.isEmpty, let value = Money.parse(current), value >= 0 else { return nil }
+                operands.append(value)
+                operators.append(ch)
+                current = ""
+            } else if ch.isWhitespace {
+                continue
+            } else {
+                current.append(ch)
+            }
+        }
+        guard !current.isEmpty, let last = Money.parse(current), last >= 0 else { return nil }
+        operands.append(last)
+
+        var total = operands[0]
+        for (index, op) in operators.enumerated() {
+            let rhs = operands[index + 1]
+            let (next, overflow) = op == "+"
+                ? total.addingReportingOverflow(rhs)
+                : total.subtractingReportingOverflow(rhs)
+            guard !overflow else { return nil }
+            total = next
+        }
+        return total >= 0 ? total : nil
+    }
+}
+
+struct FrequentCategory: Hashable, Identifiable {
+    let category: String
+    let subcategory: String?
+    var id: String { "\(category)/\(subcategory ?? "")" }
+    var label: String { subcategory.map { "\(category) › \($0)" } ?? category }
+
+    static func top(in transactions: [LedgerTransaction], flow: CategoryFlow,
+                    available: [String: Set<String>], asOf now: Date, limit: Int = 5) -> [Self] {
+        let targetKind: TransactionKind = flow == .expense ? .expense : .income
+        var stats: [Self: (count: Int, latest: Date)] = [:]
+        for tx in LedgerTransaction.effectiveOnly(transactions, asOf: now) where tx.kind == targetKind {
+            guard let cat = tx.category, let allowedSubs = available[cat] else { continue }
+            let sub = tx.subcategory?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedSub = (sub?.isEmpty == false) ? sub : nil
+            if let resolvedSub, !allowedSubs.contains(resolvedSub) { continue }
+            let item = Self(category: cat, subcategory: resolvedSub)
+            let prev = stats[item]
+            stats[item] = ((prev?.count ?? 0) + 1, max(prev?.latest ?? .distantPast, tx.date))
+        }
+        return stats
+            .sorted { lhs, rhs in
+                if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
+                if lhs.value.latest != rhs.value.latest { return lhs.value.latest > rhs.value.latest }
+                return lhs.key.label < rhs.key.label
+            }
+            .prefix(limit)
+            .map(\.key)
+    }
+}
+
+enum LedgerMonthProgress {
+    static func fraction(year: Int, month: Int, asOf now: Date, calendar: Calendar = LedgerFormat.calendar) -> Double? {
+        let parts = calendar.dateComponents([.year, .month, .day], from: now)
+        guard parts.year == year, parts.month == month, let day = parts.day,
+              let days = calendar.range(of: .day, in: .month, for: now)?.count, days > 0 else { return nil }
+        return min(1, max(0, Double(day) / Double(days)))
+    }
+}
+
+/// 只按账单里出现的路径构建筛选目录，兼容已改名或已从记账菜单移除的历史分类。
+struct BillCategoryOptions {
+    enum Group: String, CaseIterable {
+        case expense = "支出"
+        case income = "收入"
+        case shared = "收支共用"
+        case other = "转账及其他"
+    }
+
+    struct Item: Identifiable {
+        let name: String
+        let group: Group
+        let children: [String]
+        var id: String { name }
+
+        var icon: String {
+            switch name {
+            case "还款": "creditcard"
+            case "内部转账", "转账": "arrow.left.arrow.right"
+            case "退款": "arrow.uturn.backward"
+            case "借出": "arrow.up.right"
+            case "借入": "arrow.down.left"
+            case "职业收入": "banknote"
+            case "投资回报": "chart.line.uptrend.xyaxis"
+            case "其他收益": "wallet.bifold"
+            default: TransactionCategorySymbol.icon(for: name)
+            }
+        }
+    }
+
+    let items: [Item]
+    let hasUncategorized: Bool
+
+    init(bills: [LedgerTransaction], selection: BillFilter) {
+        var kinds: [String: Set<TransactionKind>] = [:]
+        var children: [String: Set<String>] = [:]
+        var uncategorized = selection.category == .uncategorized
+        for bill in bills {
+            guard let name = bill.category, !name.isEmpty else {
+                uncategorized = true
+                continue
+            }
+            kinds[name, default: []].insert(bill.kind)
+            if let child = bill.subcategory, !child.isEmpty {
+                children[name, default: []].insert(child)
+            }
+        }
+        if case .named(let name) = selection.category {
+            children[name, default: []].formUnion(selection.subcategories)
+            if kinds[name] == nil { kinds[name] = [] }
+        }
+        hasUncategorized = uncategorized
+        items = kinds.map { name, types in
+            let group: Group
+            switch (types.contains(.expense), types.contains(.income)) {
+            case (true, false): group = .expense
+            case (false, true): group = .income
+            case (true, true): group = .shared
+            case (false, false): group = .other
+            }
+            return Item(name: name, group: group, children: (children[name] ?? []).sorted {
+                $0.localizedStandardCompare($1) == .orderedAscending
+            })
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func item(for category: BillFilter.Category?) -> Item? {
+        guard case .named(let name) = category else { return nil }
+        return items.first { $0.name == name }
+    }
+}
+
+enum BillPeriod: String {
+    case week = "周", month = "月", year = "年", statement = "账单周期", all = "全部"
+
+    static func options(account: Bool, statementDay: Int?) -> [Self] {
+        var result: [Self] = [.week, .month, .year]
+        if account {
+            if statementDay != nil { result.append(.statement) }
+            result.append(.all)
+        }
+        return result
+    }
+
+    func date(for bill: LedgerTransaction) -> Date {
+        self == .statement ? bill.cardPeriodDate : bill.date
+    }
+
+    func interval(containing date: Date, calendar: Calendar, statementDay: Int?) -> DateInterval? {
+        switch self {
+        case .week: calendar.dateInterval(of: .weekOfYear, for: date)
+        case .month: calendar.dateInterval(of: .month, for: date)
+        case .year: calendar.dateInterval(of: .year, for: date)
+        case .statement:
+            statementDay.flatMap { CreditCardStatement.billingPeriod(containing: date, dayOfMonth: $0, calendar: calendar) }
+        case .all: nil
+        }
+    }
+
+    /// 账户详情始终提供当前周期，即使本期还没有消费。筛选时只提供有匹配项的周期。
+    func intervals(in bills: [LedgerTransaction], calendar: Calendar, statementDay: Int?, current: Date?) -> [DateInterval] {
+        if self == .all {
+            let dates = bills.lazy.map(\.date)
+            guard let first = dates.min() ?? current, let last = dates.max() ?? current,
+                  let end = calendar.dateInterval(of: .day, for: last)?.end else { return [] }
+            return [DateInterval(start: calendar.startOfDay(for: first), end: end)]
+        }
+        // 流水按时间读取，相邻账单通常属于同一期，避免逐笔重复计算月末边界。
+        var result = Set<DateInterval>()
+        var last: DateInterval?
+        for bill in bills {
+            let anchor = date(for: bill)
+            if let last, (last.start..<last.end).contains(anchor) { continue }
+            last = interval(containing: anchor, calendar: calendar, statementDay: statementDay)
+            if let last { result.insert(last) }
+        }
+        if let current, let span = interval(containing: current, calendar: calendar, statementDay: statementDay) {
+            result.insert(span)
+        }
+        return result.sorted { $0.start > $1.start }
+    }
+
+    func title(for interval: DateInterval, calendar: Calendar) -> String {
+        switch self {
+        case .week, .statement:
+            let lastDay = calendar.date(byAdding: .day, value: -1, to: interval.end) ?? interval.start
+            let endPattern = calendar.isDate(interval.start, equalTo: lastDay, toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
+            return "\(LedgerFormat.date(interval.start))–\(LedgerFormat.date(lastDay, pattern: endPattern))"
+        case .month: return LedgerFormat.date(interval.start, pattern: "yyyy年M月")
+        case .year: return LedgerFormat.date(interval.start, pattern: "yyyy年")
+        case .all: return "全部账单"
+        }
+    }
+}
+
+/// 先在全账本分摊报销，再按筛选、账户和日期挑选贡献金额，避免跨账户或跨月到账丢失。
+struct BillSummaryIndex {
+    private let byID: [String: LedgerTransaction]
+
+    init(effective: [LedgerTransaction]) {
+        byID = Dictionary(uniqueKeysWithValues: effective.map { ($0.id, $0) })
+    }
+
+    func totals(for bills: [LedgerTransaction]) -> BillGroupSummary {
+        BillGroupSummary.summarizeEffective(bills.compactMap { byID[$0.id] })
+    }
+}
+
+struct BillGroupSummary: Equatable {
+    let expense: Cents
+    let income: Cents
+
+    static func summarize(_ bills: [LedgerTransaction], asOf now: Date) -> Self {
+        summarizeEffective(LedgerTransaction.effectiveOnly(bills, asOf: now))
+    }
+
+    static func summarizeEffective(_ effective: [LedgerTransaction]) -> Self {
+        var expense: Cents = 0
+        var income: Cents = 0
+        for bill in effective {
+            if let value = LedgerStats.contribution(bill, to: .expense) { expense += value }
+            if let value = LedgerStats.contribution(bill, to: .income) { income += value }
+        }
+        return Self(expense: expense, income: income)
+    }
+
+    var compactText: String? {
+        var parts: [String] = []
+        if expense != 0 { parts.append("支 \(LedgerFormat.money(expense))") }
+        if income != 0 { parts.append("收 \(LedgerFormat.money(income))") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+enum LinkedBillDestination: Identifiable, Equatable {
+    case advance(String)
+    case loan(String)
+    case reimbursement(String)
+
+    var id: String {
+        switch self {
+        case .advance(let id): "advance:\(id)"
+        case .loan(let id): "loan:\(id)"
+        case .reimbursement(let id): "reimbursement:\(id)"
+        }
+    }
+
+    init?(_ transaction: LedgerTransaction) {
+        switch transaction.kind {
+        case .advanceRecovery:
+            guard let id = transaction.advanceSourceID, !id.isEmpty else { return nil }
+            self = .advance(id)
+        case .loanRecovery:
+            guard let id = transaction.loanSourceID, !id.isEmpty else { return nil }
+            self = .loan(id)
+        case .reimbursement:
+            guard let id = transaction.reimbursementClaimID, !id.isEmpty else { return nil }
+            self = .reimbursement(id)
+        default:
+            return nil
+        }
+    }
+}
+
+extension BillFilter.Category {
+    var label: String {
+        switch self {
+        case .named(let name): name
+        case .uncategorized: "无分类"
+        }
+    }
+}
+
+enum BillFilterDatePreset: String, CaseIterable, Identifiable {
+    case last7Days = "近7天"
+    case last30Days = "近30天"
+    case thisMonth = "本月"
+    case lastMonth = "上月"
+    case thisYear = "今年"
+
+    var id: String { rawValue }
+
+    func range(asOf now: Date, calendar: Calendar = LedgerFormat.calendar) -> ClosedRange<Date> {
+        let today = calendar.startOfDay(for: now)
+        switch self {
+        case .last7Days:
+            let start = calendar.date(byAdding: .day, value: -6, to: today) ?? today
+            return start...today
+        case .last30Days:
+            let start = calendar.date(byAdding: .day, value: -29, to: today) ?? today
+            return start...today
+        case .thisMonth:
+            return Self.intervalRange(calendar.dateInterval(of: .month, for: today), fallback: today, calendar: calendar)
+        case .lastMonth:
+            let previous = calendar.date(byAdding: .month, value: -1, to: today) ?? today
+            return Self.intervalRange(calendar.dateInterval(of: .month, for: previous), fallback: today, calendar: calendar)
+        case .thisYear:
+            return Self.intervalRange(calendar.dateInterval(of: .year, for: today), fallback: today, calendar: calendar)
+        }
+    }
+
+    static func matching(_ days: ClosedRange<Date>?, asOf now: Date, calendar: Calendar = LedgerFormat.calendar) -> Self? {
+        guard let days else { return nil }
+        let start = calendar.startOfDay(for: days.lowerBound)
+        let end = calendar.startOfDay(for: days.upperBound)
+        return allCases.first { preset in
+            let candidate = preset.range(asOf: now, calendar: calendar)
+            return calendar.isDate(start, inSameDayAs: candidate.lowerBound)
+                && calendar.isDate(end, inSameDayAs: candidate.upperBound)
+        }
+    }
+
+    private static func intervalRange(_ interval: DateInterval?, fallback: Date, calendar: Calendar) -> ClosedRange<Date> {
+        guard let interval,
+              let lastDay = calendar.date(byAdding: .day, value: -1, to: interval.end) else {
+            return fallback...fallback
+        }
+        return calendar.startOfDay(for: interval.start)...calendar.startOfDay(for: lastDay)
+    }
+}
+
+enum BillFilterKindGroup {
+    static let primary: [TransactionKind] = [.expense, .income, .transfer, .repayment, .refund]
+    static let secondary: [TransactionKind] = TransactionKind.allCases.filter { !primary.contains($0) }
+}
+
+struct BillFilterAccountOptions {
+    enum Group: String, CaseIterable {
+        case asset = "资产账户"
+        case liability = "负债账户"
+        case inactive = "已停用"
+        case historical = "历史账户"
+    }
+
+    struct Item: Identifiable, Equatable {
+        let name: String
+        let group: Group
+        let state: AccountState?
+        var id: String { name }
+    }
+
+    let items: [Item]
+
+    init(accountStates: [AccountState], transactions: [LedgerTransaction], selected: String?) {
+        var seen: Set<String> = []
+        var grouped: [Group: [Item]] = [:]
+        for state in accountStates where !state.name.isEmpty && seen.insert(state.name).inserted {
+            let group: Group = state.isInactive ? .inactive : (state.isLiability ? .liability : .asset)
+            grouped[group, default: []].append(Item(name: state.name, group: group, state: state))
+        }
+        let extraNames = Set(
+            transactions.flatMap { [$0.account, $0.toAccount].compactMap { $0 } }
+                + [selected].compactMap { $0 }
+        )
+        .filter { !$0.isEmpty && !seen.contains($0) }
+        .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        grouped[.historical] = extraNames.map { Item(name: $0, group: .historical, state: nil) }
+        items = Group.allCases.flatMap { grouped[$0] ?? [] }
+    }
+
+    func items(in group: Group) -> [Item] {
+        items.filter { $0.group == group }
+    }
+
+    func state(for name: String) -> AccountState? {
+        items.first { $0.name == name }?.state
+    }
+}
+
+struct BillFilterChip: Identifiable, Equatable {
+    enum Field: String, Hashable {
+        case days, account, category, kind, tag
+    }
+
+    let field: Field
+    let title: String
+    var id: Field { field }
+}
+
+enum BillFilterSummary {
+    static func chips(for filter: BillFilter, asOf now: Date, calendar: Calendar = LedgerFormat.calendar) -> [BillFilterChip] {
+        var result: [BillFilterChip] = []
+        if let days = filter.days {
+            let title = BillFilterDatePreset.matching(days, asOf: now, calendar: calendar)?.rawValue
+                ?? "\(LedgerFormat.date(days.lowerBound)) 至 \(LedgerFormat.date(days.upperBound))"
+            result.append(BillFilterChip(field: .days, title: title))
+        }
+        if let account = filter.account {
+            result.append(BillFilterChip(field: .account, title: "账户 \(account)"))
+        }
+        if let category = filter.category {
+            let children = filter.subcategories.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            let title = children.isEmpty
+                ? "分类 \(category.label)"
+                : "\(category.label) / \(children.joined(separator: "、"))"
+            result.append(BillFilterChip(field: .category, title: title))
+        }
+        if let kind = filter.kind {
+            result.append(BillFilterChip(field: .kind, title: LedgerFormat.kind(kind)))
+        }
+        if let tag = filter.tag {
+            result.append(BillFilterChip(field: .tag, title: "#\(tag)"))
+        }
+        return result
+    }
+
+    static func removing(_ field: BillFilterChip.Field, from filter: BillFilter) -> BillFilter {
+        var copy = filter
+        switch field {
+        case .days: copy.days = nil
+        case .account: copy.account = nil
+        case .category:
+            copy.category = nil
+            copy.subcategories.removeAll()
+        case .kind: copy.kind = nil
+        case .tag: copy.tag = nil
+        }
+        return copy
     }
 }

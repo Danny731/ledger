@@ -22,7 +22,7 @@ private let fixture = """
 
 private func makeContainer() throws -> ModelContainer {
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
-    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: configuration)
+    return try ModelContainer(for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: configuration)
 }
 
 @Suite struct LibraryServiceTests {
@@ -42,7 +42,8 @@ private func makeContainer() throws -> ModelContainer {
         #expect(report.balances["储蓄卡"] == 774_806)
         #expect(report.balances["零钱"] == 100_000)
         #expect(report.balances["信用卡"] == -25000)
-        #expect(report.netWorth == 849_806)
+        #expect(report.loanReceivable == 20_000)
+        #expect(report.netWorth == 869_806)
         #expect(report.allCheckpointsPassed)
     }
 

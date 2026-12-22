@@ -23,17 +23,27 @@ struct BudgetView: View {
         return (components.year ?? 2026, components.month ?? 1)
     }
 
+    private var monthPace: Double? {
+        let info = currentYearMonth
+        return LedgerMonthProgress.fraction(year: info.year, month: info.month, asOf: model.now, calendar: calendar)
+    }
+
     var body: some View {
         List {
-            if let total = statuses.first(where: \.isTotal) {
-                Section("总预算 · \(LedgerFormat.month(year: currentYearMonth.year, month: currentYearMonth.month))") {
+            Section {
+                if let total = statuses.first(where: \.isTotal) {
                     statusRow(total)
-                }
-            } else {
-                Section("总预算 · \(LedgerFormat.month(year: currentYearMonth.year, month: currentYearMonth.month))") {
+                } else {
                     Button { editor = .total } label: {
                         Label("设置总预算…", systemImage: "plus.circle")
                     }
+                }
+            } header: {
+                Text("总预算 · \(LedgerFormat.month(year: currentYearMonth.year, month: currentYearMonth.month))")
+            } footer: {
+                if let pace = monthPace {
+                    Text("本月已过 \(Int((pace * 100).rounded()))%，进度条竖线表示当前时间进度。")
+                        .foregroundStyle(LedgerColor.secondary)
                 }
             }
             let categoryStatuses = statuses.filter { !$0.isTotal }
@@ -46,6 +56,7 @@ struct BudgetView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .onAppear(perform: reload)
         .onChange(of: isVisible) { _, visible in
             if visible { reload() }
@@ -82,6 +93,19 @@ struct BudgetView: View {
                     ProgressView(value: min(max(progress, 0), 1), total: 1)
                         .accessibilityIdentifier("budget.progress.\(key)")
                         .tint(status.isOver ? LedgerColor.expense : LedgerColor.accent)
+                        .overlay {
+                            if let pace = monthPace {
+                                GeometryReader { geo in
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(Color.primary.opacity(0.45))
+                                        .frame(width: 2, height: 10)
+                                        .position(x: max(1, min(geo.size.width - 1, geo.size.width * pace)),
+                                                  y: geo.size.height / 2)
+                                }
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            }
+                        }
                 }
                 Text(LedgerFormat.budgetAvailability(budget: status.budget, spent: status.spent))
                     .font(.subheadline.weight(.medium)).monospacedDigit()

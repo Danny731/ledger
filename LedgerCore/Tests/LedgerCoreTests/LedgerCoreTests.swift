@@ -168,7 +168,8 @@ private func importFixture(_ text: String = fixture) throws -> ImportResult {
         #expect(report.balances["零钱"] == 100_000)
         // 信用卡：−500 − 60 + 10 + 300
         #expect(report.balances["信用卡"] == -25000)
-        #expect(report.netWorth == 849_806)
+        #expect(report.loanReceivable == 20_000)
+        #expect(report.netWorth == 869_806)
     }
 
     @Test func verifiesBalanceSnapshotsRecordedInAdjustmentNotes() throws {
@@ -188,7 +189,7 @@ private func importFixture(_ text: String = fixture) throws -> ImportResult {
         let report = LedgerReplay.run(transactions: result.transactions, excludedFromNetWorth: ["零钱"])
         #expect(report.balances["零钱"] == 100_000)
         #expect(report.excludedBalance == 100_000)
-        #expect(report.netWorth == 749_806)
+        #expect(report.netWorth == 769_806)
     }
 
     @Test func rejectsExcludingAnAccountThatIsNotInTheFile() {

@@ -316,6 +316,73 @@ final class UIAuditRegressionTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["report.detail.total"].firstMatch.label.contains("-0.50"))
     }
 
+    func testExpensePresetsAndParentOnly() {
+        launch(["--ledger-expense-presets"])
+        app.buttons["addTransaction"].tap()
+        let meal = app.buttons["transaction.category.餐饮"]
+        meal.tap()
+        for name in ["三餐", "奶茶咖啡", "饮料", "食材", "零食", "聚餐"] {
+            XCTAssertTrue(app.buttons["transaction.subcategory.choice.\(name)"].waitForExistence(timeout: 3))
+        }
+        app.buttons["transaction.subcategory.choice.饮料"].tap()
+        let summary = app.staticTexts["transaction.categorySummary"]
+        XCTAssertEqual(summary.label, "餐饮 › 饮料")
+        meal.tap()
+        XCTAssertTrue(app.buttons["transaction.subcategory.choice.饮料"].isSelected)
+        app.buttons["transaction.subcategory.parent"].tap()
+        XCTAssertEqual(summary.label, "餐饮")
+        let other = app.buttons["transaction.category.其他"]
+        let account = app.buttons["transaction.account"]
+        if !other.isHittable || other.frame.maxY > account.frame.minY {
+            app.buttons["transaction.keypad.toggle"].tap()
+        }
+        XCTAssertTrue(other.isHittable)
+        other.tap()
+        XCTAssertEqual(summary.label, "其他")
+        XCTAssertFalse(app.buttons["transaction.subcategory.close"].exists)
+    }
+
+    func testCustomSubcategoryIconAndRename() {
+        launch(["--ledger-expense-presets"])
+        manage("分类管理")
+        app.buttons["category.row.expense/购物"].tap()
+        app.buttons["subcategory.add"].tap()
+        let symbol = app.buttons["subcategory.icon.carrot"]
+        symbol.tap()
+        let field = app.textFields["subcategory.name"]
+        field.tap()
+        field.typeText("样本")
+        app.buttons["保存"].tap()
+        let item = app.buttons["subcategory.row.样本"]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.tap()
+        XCTAssertTrue(symbol.isSelected)
+        replace(field, with: "自选")
+        app.buttons["保存"].tap()
+        XCTAssertTrue(app.buttons["subcategory.row.自选"].waitForExistence(timeout: 5))
+        XCTAssertFalse(item.exists)
+    }
+
+    func testBatchCategorizationChangesSelectedExpenseOnly() {
+        launch(["--ledger-expense-presets"])
+        app.buttons["bills.batch"].tap()
+        XCTAssertFalse(app.buttons["batch.bill.income-11"].exists)
+        app.buttons["batch.parent"].tap()
+        app.buttons["餐饮"].tap()
+        app.buttons["batch.child"].tap()
+        app.buttons["聚餐"].tap()
+        XCTAssertFalse(app.buttons["应用"].isEnabled)
+        let target = app.buttons["batch.bill.fixture-11"]
+        reveal(target)
+        target.tap()
+        app.buttons["应用"].tap()
+        app.alerts.buttons["确认修改"].tap()
+        let saved = app.buttons["bills.bill.fixture-11"]
+        reveal(saved)
+        XCTAssertTrue(saved.label.contains("聚餐"), saved.label)
+        XCTAssertFalse(app.buttons["bills.bill.traffic"].label.contains("聚餐"))
+    }
+
     func testCategoryTypeAndMigrationHaveVisibleWorkingSelectors() {
         launch([])
         manage("分类管理")
@@ -383,6 +450,31 @@ final class UIAuditRegressionTests: XCTestCase {
         app.buttons["取消"].tap()
         XCTAssertTrue(add.isHittable)
     }
+    func testRefundPickerShowsPaymentAndRemainingBeforeAndAfterSelection() {
+        launch([])
+        app.buttons["addTransaction"].tap()
+        app.buttons["transaction.kind.more"].tap()
+        app.buttons["退款"].tap()
+        app.buttons["refund.chooseTarget"].tap()
+
+        let partial = app.buttons["refund.target.refunded"]
+        XCTAssertTrue(partial.waitForExistence(timeout: 5))
+        for text in ["测试部分退款", "测试现金", "¥9.80", "原金额 ¥10.00", "已退 ¥2.00", "可退 ¥8.00"] {
+            XCTAssertTrue(partial.label.contains(text), partial.label)
+        }
+        let plain = app.buttons["refund.target.traffic"]
+        XCTAssertTrue(plain.label.contains("¥50.00"), plain.label)
+        XCTAssertFalse(plain.label.contains("已退"))
+        XCTAssertFalse(plain.label.contains("可退"))
+        partial.tap()
+        let selected = app.descendants(matching: .any)["refund.selected"].firstMatch
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
+        XCTAssertTrue(selected.label.contains("¥9.80") && selected.label.contains("可退 ¥8.00"), selected.label)
+        app.buttons["换一笔"].tap()
+        plain.tap()
+        XCTAssertTrue(selected.label.contains("¥50.00") && !selected.label.contains("已退"), selected.label)
+    }
+
     func testNewRefundStillUpdatesOriginalAndMonthlyExpenseAtLargeType() {
         launch(["--ledger-ax5", "--ledger-dark"])
         app.buttons["addTransaction"].tap()
@@ -396,6 +488,8 @@ final class UIAuditRegressionTests: XCTestCase {
         choose.tap()
         let target = app.buttons["refund.target.fixture-11"]
         reveal(target)
+        XCTAssertTrue(target.label.contains("¥1,234.81"), target.label)
+        XCTAssertTrue(target.label.contains("原金额 ¥1,234.56"), target.label)
         target.tap()
         XCTAssertTrue(app.buttons["保存"].isEnabled)
         app.buttons["保存"].tap()

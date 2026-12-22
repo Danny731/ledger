@@ -147,8 +147,10 @@ private struct PieSection: View {
     var body: some View {
         let breakdown = breakdown
         let chartBreakdown = breakdown.filter { $0.amount > 0 }
-        let chartColors = chartBreakdown.indices.map { LedgerColor.category($0) }
+        let colorIndices = LedgerPalette.pieColorIndices(for: chartBreakdown.map(\.name))
+        let chartColors = colorIndices.map { LedgerColor.category($0) }
         let colorsByName = Dictionary(uniqueKeysWithValues: zip(chartBreakdown.map(\.name), chartColors))
+        let plottedTotal = chartBreakdown.reduce(0.0) { $0 + Double($1.amount) }
         List {
             if breakdown.isEmpty {
                 ContentUnavailableView("这个月没有支出", systemImage: "chart.pie")
@@ -209,26 +211,42 @@ private struct PieSection: View {
                 }
                 Section {
                     ForEach(breakdown) { item in
+                        let share: Double? = item.amount > 0 && plottedTotal > 0 ? Double(item.amount) / plottedTotal : nil
+                        let shareText = share.map { value in
+                            value < 0.001 ? "<0.1%" : value.formatted(.percent.precision(.fractionLength(0...1)))
+                        }
                         Button {
                             showBills(for: item.name)
                         } label: {
-                            LedgerPair {
-                                HStack(spacing: 8) {
-                                    if let color = colorsByName[item.name] {
-                                        Circle().fill(color).frame(width: 9, height: 9)
-                                            .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 6) {
+                                LedgerPair {
+                                    HStack(spacing: 8) {
+                                        if let color = colorsByName[item.name] {
+                                            Circle().fill(color).frame(width: 9, height: 9)
+                                                .accessibilityHidden(true)
+                                        }
+                                        Text(item.name)
                                     }
-                                    Text(item.name)
+                                } trailing: {
+                                    HStack(alignment: .firstTextBaseline) {
+                                        VStack(alignment: .trailing, spacing: 2) {
+                                            Text(LedgerFormat.money(item.amount))
+                                                .font(.body.weight(.semibold)).monospacedDigit()
+                                            Text(shareText.map { "\($0) · \(item.count) 笔" } ?? "\(item.count) 笔")
+                                                .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                        }
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    }
                                 }
-                            } trailing: {
-                                HStack(alignment: .firstTextBaseline) {
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        Text(LedgerFormat.money(item.amount))
-                                            .font(.body.weight(.semibold)).monospacedDigit()
-                                        Text("\(item.count) 笔")
-                                            .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                if let share, let color = colorsByName[item.name] {
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.primary.opacity(0.07))
+                                            Capsule().fill(color).frame(width: max(4, geo.size.width * min(1, share)))
+                                        }
                                     }
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    .frame(height: 4)
+                                    .accessibilityHidden(true)
                                 }
                             }
                             .frame(minHeight: 44).contentShape(Rectangle())
@@ -351,6 +369,7 @@ private struct TrendSection: View {
     let model: AppModel
     let calendar: Calendar
     let range: TrendRange
+    @State private var selectedMonth: ReportSelection?
 
     private var monthly: [MonthlySummary] {
         range.summaries(LedgerStats.monthly(model.effectiveTransactions, calendar: calendar),
@@ -401,7 +420,19 @@ private struct TrendSection: View {
                 }
                 Section("明细") {
                     ForEach(monthly.reversed(), id: \.yearMonthKey) { month in
-                        monthDetail(month)
+                        Button {
+                            selectedMonth = ReportSelection(year: month.year, month: month.month, scope: .monthly(.expense))
+                        } label: {
+                            HStack(spacing: 8) {
+                                monthDetail(month)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("report.trend.month.\(month.yearMonthKey)")
                     }
@@ -409,6 +440,9 @@ private struct TrendSection: View {
             }
         }
         .listStyle(.insetGrouped)
+        .sheet(item: $selectedMonth) { selection in
+            ReportBillsView(model: model, selection: selection)
+        }
     }
 
     private func monthDetail(_ month: MonthlySummary) -> some View {
@@ -565,11 +599,11 @@ struct ReportBillsView: View {
                 } footer: {
                     switch selection.scope {
                     case .monthly(.expense):
-                        Text("支出按实付扣减退款和报销，并计入转账与还款的手续费或优惠。")
+                        Text("支出扣除退款、报销及朋友承担的部分，计入转账与还款的手续费或优惠。")
                     case .monthly(.income):
                         Text("汇总本月已生效且计入收支的收入账单。")
                     case .category, .day:
-                        Text("按实付减已退款计入支出；不包含“不计收支”、未生效账单和转账手续费。")
+                        Text("按扣除退款、报销及朋友分摊后的自付金额汇总。不含“不计收支”、未生效账单和转账手续费。")
                     }
                 }
                 if transactions.isEmpty {
@@ -589,6 +623,10 @@ struct ReportBillsView: View {
                                           transaction.account, transaction.toAccount.map { "→ " + $0 },
                                           transaction.category, transaction.subcategory].compactMap { $0 }.joined(separator: " · "))
                                         .font(.caption).foregroundStyle(LedgerColor.secondary)
+                                    if let advance = transaction.advanceAmount {
+                                        Text("原垫付 \(LedgerFormat.money(advance)) · 免收 \(LedgerFormat.money(transaction.advanceWaived ?? 0))")
+                                            .font(.caption).foregroundStyle(LedgerColor.secondary).monospacedDigit()
+                                    }
                                     if let refunded = transaction.refundedAmount {
                                         Text("实付 \(LedgerFormat.money(transaction.paidAmount)) · 已退 \(LedgerFormat.money(refunded))")
                                             .font(.caption).foregroundStyle(LedgerColor.secondary).monospacedDigit()

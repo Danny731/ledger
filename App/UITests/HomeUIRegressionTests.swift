@@ -99,6 +99,11 @@ final class HomeUIRegressionTests: XCTestCase {
         XCTAssertEqual(netWorth.label, "¥1,058.79")
         let account = app.buttons["home.account.测试现金"]
         reveal(account)
+        let accountCell = app.cells.containing(.button, identifier: "home.account.测试现金").firstMatch
+        if accountCell.exists {
+            XCTAssertGreaterThanOrEqual(accountCell.frame.minX, 12)
+            XCTAssertEqual(accountCell.frame.minX, app.frame.maxX - accountCell.frame.maxX, accuracy: 4)
+        }
         account.tap()
         XCTAssertTrue(app.navigationBars["测试现金"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -128,7 +133,14 @@ final class HomeUIRegressionTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["主页"].exists)
         XCTAssertFalse(app.buttons["accounts.add"].exists)
 
-        app.buttons["设置总预算…"].tap()
+        let setupBudget = app.buttons["设置总预算…"]
+        XCTAssertTrue(setupBudget.waitForExistence(timeout: 5))
+        let setupBudgetCell = app.cells.containing(.button, identifier: "设置总预算…").firstMatch
+        if setupBudgetCell.exists {
+            XCTAssertGreaterThanOrEqual(setupBudgetCell.frame.minX, 12)
+            XCTAssertEqual(setupBudgetCell.frame.minX, app.frame.maxX - setupBudgetCell.frame.maxX, accuracy: 4)
+        }
+        setupBudget.tap()
         let amount = app.textFields["budget.amount"]
         amount.tap()
         amount.typeText("2500")
@@ -177,6 +189,143 @@ final class HomeUIRegressionTests: XCTestCase {
         app.buttons["addTransaction"].tap()
         app.buttons["transaction.account"].tap()
         XCTAssertLessThan(app.buttons[firstName].frame.minY, app.buttons[secondName].frame.minY)
+    }
+
+    func testAccountActivityUsesFixedAccountAndMonthlyTotals() {
+        launch([])
+        app.segmentedControls.buttons["资产"].tap()
+        app.buttons["home.account.测试现金"].tap()
+        let period = app.buttons["bills.period.current"]
+        let picker = app.segmentedControls["bills.period"]
+        XCTAssertTrue(picker.buttons["月"].isSelected)
+        XCTAssertFalse(picker.buttons["账单周期"].exists)
+        XCTAssertTrue(period.label.contains("2026年11月"))
+        let balance = app.staticTexts["bills.summary.balance"]
+        XCTAssertTrue(balance.label.contains("687.39"), balance.label)
+        app.swipeUp()
+        let cashView = XCTAttachment(screenshot: app.screenshot())
+        cashView.name = "account-month"
+        cashView.lifetime = .keepAlways
+        add(cashView)
+        app.buttons["bills.previousMonth"].tap()
+        XCTAssertTrue(period.label.contains("2026年10月"))
+        XCTAssertTrue(balance.label.contains("234.81"), balance.label)
+        picker.buttons["全部"].tap()
+        let expense = app.descendants(matching: .any)["bills.summary.支出"].firstMatch
+        XCTAssertTrue(expense.label.contains("2,547.42"), expense.label)
+        app.buttons["bills.filter.open"].tap()
+        XCTAssertFalse(app.buttons["bills.filter.account"].exists)
+        let fixed = app.descendants(matching: .any)["account.filter.fixed"].firstMatch
+        XCTAssertTrue(fixed.label.contains("测试现金"))
+        app.buttons["bills.filter.category"].tap()
+        app.buttons["bills.filter.category.option.测试餐饮"].tap()
+        app.buttons["bills.filter.subcategory.option.测试午餐"].tap()
+        app.buttons["bills.filter.category.done"].tap()
+        app.buttons["应用"].tap()
+        let count = app.descendants(matching: .any)["bills.summary.命中笔数"].firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 5))
+        XCTAssertTrue(count.label.contains("2"), count.label)
+        XCTAssertTrue(expense.label.contains("2,469.62"), expense.label)
+        let sort = app.buttons["bills.sort"]
+        reveal(sort)
+        sort.tap()
+        app.buttons["按金额"].tap()
+        let first = app.buttons["account.bill.fixture-11"]
+        reveal(first)
+        XCTAssertTrue(first.label.contains("2026年11月12日"), first.label)
+        XCTAssertFalse(app.buttons["account.bill.traffic"].exists)
+        first.tap()
+        XCTAssertTrue(app.navigationBars["编辑账单"].waitForExistence(timeout: 4))
+    }
+
+    func testStatementPostingBatchAndSwipeUndo() {
+        launch(["--ledger-card-posting"])
+        app.segmentedControls.buttons["资产"].tap()
+        app.buttons["home.account.测试卡"].tap()
+        let unbilled = app.descendants(matching: .any)["account.creditUnbilled"].firstMatch
+        let balance = app.descendants(matching: .any)["account.balance"].firstMatch
+        XCTAssertTrue(unbilled.label.contains("60.00"), unbilled.label)
+        let originalBalance = balance.label
+        let button = app.buttons["account.posting.open"]
+        reveal(button)
+        button.tap()
+        for id in ["late-a", "late-b", "late-refund"] {
+            let bill = app.buttons["posting.bill." + id]
+            reveal(bill)
+            bill.tap()
+        }
+        let total = app.descendants(matching: .any)["posting.total"].firstMatch
+        XCTAssertTrue(total.label.contains("105.00"), total.label)
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = "card-posting"
+        preview.lifetime = .keepAlways
+        add(preview)
+        app.buttons["posting.apply"].tap()
+        app.alerts.buttons["确认调整"].tap()
+        XCTAssertTrue(unbilled.waitForExistence(timeout: 5))
+        XCTAssertTrue(unbilled.label.contains("165.00"), unbilled.label)
+        XCTAssertEqual(balance.label, originalBalance)
+        let expense = app.staticTexts["bills.summary.支出"]
+        reveal(expense)
+        XCTAssertTrue(expense.label.contains("165.00"), expense.label)
+        let moved = app.buttons["account.bill.late-b"]
+        reveal(moved)
+        XCTAssertTrue(moved.label.contains("计入 2026年12月12日"), moved.label)
+        XCTAssertTrue(app.staticTexts["11月12日"].exists)
+        moved.swipeLeft()
+        app.buttons["account.posting.single"].tap()
+        XCTAssertTrue(app.segmentedControls.buttons["恢复自动"].isSelected)
+        app.buttons["posting.apply"].tap()
+        app.alerts.buttons["确认调整"].tap()
+        XCTAssertTrue(expense.waitForExistence(timeout: 5))
+        XCTAssertTrue(expense.label.contains("144.00"), expense.label)
+        let month = app.segmentedControls["bills.period"].buttons["月"]
+        // 撤销后列表变短，分段控制可能在半透明导航栏下方。
+        app.swipeDown()
+        reveal(month)
+        month.tap()
+        XCTAssertTrue(month.isSelected)
+        XCTAssertTrue(expense.label.contains("165.00"), expense.label)
+        XCTAssertTrue(app.buttons["bills.period.current"].label.contains("2026年11月"))
+    }
+
+    func testCardActivityUsesOpenCycleAndSkipsRepaymentPrincipal() {
+        launch(["--ledger-card-statement"])
+        app.segmentedControls.buttons["资产"].tap()
+        app.buttons["home.account.测试卡"].tap()
+        let picker = app.segmentedControls["bills.period"]
+        XCTAssertTrue(picker.buttons["月"].isSelected)
+        XCTAssertFalse(picker.buttons["账单周期"].exists)
+        app.buttons["account.creditStatementDay"].tap()
+        app.buttons["account.creditStatementDay.picker"].tap()
+        app.buttons["12 日"].tap()
+        app.buttons["保存"].tap()
+
+        let cycle = picker.buttons["账单周期"]
+        reveal(cycle)
+        XCTAssertTrue(cycle.isSelected)
+        let title = app.buttons["bills.period.current"]
+        reveal(title)
+        XCTAssertTrue(title.label.contains("11月13日") && title.label.contains("12月12日"), title.label)
+        let expense = app.staticTexts["bills.summary.支出"]
+        XCTAssertTrue(expense.label.contains("126.45"), expense.label)
+        XCTAssertTrue(app.staticTexts["本期支出"].exists)
+        app.swipeUp()
+        let cardView = XCTAttachment(screenshot: app.screenshot())
+        cardView.name = "account-cycle"
+        cardView.lifetime = .keepAlways
+        add(cardView)
+        app.buttons["bills.previousPeriod"].tap()
+        XCTAssertTrue(title.label.contains("10月13日") && title.label.contains("11月12日"), title.label)
+        XCTAssertTrue(expense.label.contains("3,000.00"), expense.label)
+        app.buttons["bills.nextPeriod"].tap()
+        XCTAssertTrue(expense.label.contains("126.45"))
+        picker.buttons["全部"].tap()
+        XCTAssertTrue(expense.label.contains("3,126.45"), expense.label)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons["home.account.测试卡"].tap()
+        reveal(cycle)
+        XCTAssertTrue(cycle.isSelected)
     }
 
     func testAccountDetailEntryUsesCurrentAccountAndRefreshesItsBalance() {

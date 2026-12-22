@@ -10,7 +10,7 @@ import SwiftUI
 enum UITestSupport {
     static func container() -> ModelContainer {
         let schema = Schema([Account.self, Category.self, Subcategory.self, Transaction.self,
-                             Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self])
+                             Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self])
         let container = try! ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let context = container.mainContext
         UserDefaults.standard.removeObject(forKey: "lastTransactionAccount")
@@ -28,6 +28,27 @@ enum UITestSupport {
         let account = Account(name: "测试现金")
         context.insert(account)
         context.insert(Account(name: "测试卡", isLiability: true))
+        if ProcessInfo.processInfo.arguments.contains("--ledger-filter-grid") {
+            let day = LedgerFormat.calendar.date(from: DateComponents(year: 2026, month: 11, day: 10))!
+            func bill(_ id: String, _ kind: TransactionKind, _ category: String?, _ child: String? = nil) {
+                context.insert(Transaction(id: "grid-\(id)", kind: kind, amount: 1200, date: day, sequence: 0,
+                                           category: category, subcategory: child, account: account))
+            }
+            for preset in ExpenseCatalog.presets {
+                bill(preset.name, .expense, preset.name)
+                for child in preset.children { bill(preset.name + child, .expense, preset.name, child) }
+            }
+            bill("old", .expense, "购物", "日常")
+            bill("none", .expense, nil)
+            bill("salary", .income, "职业收入", "薪资")
+            bill("interest", .income, "投资回报", "利息")
+            bill("other", .income, "其他收益")
+            bill("transfer", .transfer, "内部转账")
+            bill("pay", .repayment, "还款")
+            bill("lend", .lend, "借出")
+            try! context.save()
+            return container
+        }
         if ProcessInfo.processInfo.arguments.contains("--ledger-only-negative") {
             context.insert(Transaction(id: "negative", kind: .expense, amount: 100, fee: -150,
                 date: LedgerFormat.calendar.date(from: DateComponents(year: 2026, month: 11, day: 12))!, sequence: 0,
@@ -36,6 +57,8 @@ enum UITestSupport {
             return container
         }
         let category = Category(flow: .expense, name: "测试餐饮")
+        // 默认使用精简的自定义目录。迁移测试使用尚未初始化的旧目录。
+        category.expensePresetsInstalled = !ProcessInfo.processInfo.arguments.contains("--ledger-expense-presets")
         let sub = Subcategory(name: "测试午餐")
         sub.category = category
         category.subcategories = [sub]
@@ -58,6 +81,18 @@ enum UITestSupport {
         }
         context.insert(excluded)
         let day12 = LedgerFormat.calendar.date(from: DateComponents(year: 2026, month: 11, day: 12, hour: 10))!
+        if ProcessInfo.processInfo.arguments.contains("--ledger-card-posting") {
+            let card = try! context.fetch(FetchDescriptor<Account>()).first { $0.name == "测试卡" }!
+            card.creditStatementDay = 12
+            context.insert(Transaction(id: "late-a", kind: .expense, amount: 8_500, date: day12, sequence: 320,
+                                       note: "测试超市", account: card, refundedAmount: 100))
+            context.insert(Transaction(id: "late-b", kind: .expense, amount: 2_100, date: day12, sequence: 321,
+                                       note: "测试饮料", account: card))
+            context.insert(Transaction(id: "late-refund", kind: .refund, amount: 100, date: day12, sequence: 322,
+                                       note: "测试退款", account: card))
+            context.insert(Transaction(id: "regular", kind: .expense, amount: 6_000,
+                                       date: day12.addingTimeInterval(2 * 86_400), sequence: 323, account: card))
+        }
         if ProcessInfo.processInfo.arguments.contains("--ledger-card-statement") {
             let card = try! context.fetch(FetchDescriptor<Account>()).first { $0.name == "测试卡" }!
             context.insert(Transaction(id: "statement-expense", kind: .expense, amount: 300_000,
@@ -114,6 +149,14 @@ enum UITestSupport {
                 context.insert(Transaction(id: "period-\(index)", kind: .income, amount: record.3,
                                            date: date, sequence: 200 + index, account: account))
             }
+        }
+        if ProcessInfo.processInfo.arguments.contains("--ledger-advances") {
+            context.insert(Transaction(id: "shared", kind: .expense, amount: 40_000, date: day12,
+                                       sequence: 251, category: "测试餐饮", note: "测试聚餐", account: account))
+            context.insert(Transaction(id: "shared-income", kind: .income, amount: 10_000, date: day12,
+                                       sequence: 252, note: "测试转回", account: account))
+            context.insert(Transaction(id: "open-loan", kind: .lend, amount: 42_000, date: day12,
+                                       sequence: 253, account: account))
         }
         if ProcessInfo.processInfo.arguments.contains("--ledger-loans") {
             let earlier = LedgerFormat.calendar.date(byAdding: .month, value: -1, to: day12)!
@@ -173,6 +216,29 @@ enum UITestSupport {
         if ProcessInfo.processInfo.arguments.contains("--ledger-negative") {
             context.insert(Transaction(id: "negative", kind: .expense, amount: 100, fee: -50, date: day12, sequence: 36,
                                        category: "测试冲减", note: "测试冲减支出", account: account, refundedAmount: 100))
+        }
+        if ProcessInfo.processInfo.arguments.contains("--ledger-pending-orders") {
+            let expected = LedgerFormat.calendar.date(from: DateComponents(year: 2026, month: 12, day: 10))!
+            context.insert(PendingOrder(
+                id: "po-tokyo",
+                title: "东京民宿",
+                totalAmount: 200_000,
+                expectedDate: expected,
+                category: "测试交通",
+                account: "测试现金",
+                note: "入住前扣款",
+                createdAt: day12
+            ))
+            context.insert(Transaction(
+                id: "po-existing-expense",
+                kind: .expense,
+                amount: 50_000,
+                date: day12,
+                sequence: 60,
+                category: "测试餐饮",
+                note: "Airbnb 首笔定金",
+                account: account
+            ))
         }
         if ProcessInfo.processInfo.arguments.contains("--ledger-stress") {
             let longAccount = Account(name: "测试超长账户名称用于检查换行和完整显示", sortOrder: -1)

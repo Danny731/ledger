@@ -36,7 +36,7 @@ let container: ModelContainer
 do {
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
     container = try ModelContainer(
-        for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, configurations: configuration
+        for: Account.self, Category.self, Subcategory.self, Transaction.self, Budget.self, RecurringRule.self, ShoppingItem.self, ReimbursementClaim.self, PendingOrder.self, configurations: configuration
     )
     try LibraryService().importResult(result, confirmations: [], into: container)
 } catch {
